@@ -36,6 +36,14 @@ Open-source-tillägget Forest Turbo ska göra skogsscener med tusentals instanse
 - Återställ scenernas ursprungliga bildruta även om bearbetning misslyckas.
 - Dynamisk kamera, ny kamera eller ändrad kamerabana efter optimering kräver ny optimering. Tydlig UI-varning.
 
+### 4.2b Animation: 16 tidssegment utan Python-handler
+- Partitionera den fullständiga frame-rangen i högst **16 tidssegment**. Varje trädpunkts 16-bitarsmask markerar segment där trädet är synligt under **någon** av segmentets samplade bildrutor.
+- Beräkna masken vid Generera/Optimize Entire Animation och spara i punktattributet `ft_chunk_mask`.
+- Kör `GeometryNodeInputSceneTime` och numerisk bitextraktion i Geometry Nodes, före `Instance on Points`, så att varje rendering visar endast kandidater för det aktuella segmentet.
+- Uppdatera inte punktmesh med Python per bildruta. Om `ft_animation_step > 1` får segmentläge inte aktiveras; fall tillbaka till helklippets union och varna.
+- Alla 16 maskbitar måste representeras exakt som 0–65535 för att undvika flyttalsprecisionsfel. För bildrutor utanför förberett intervall varna tydligt.
+- Om en trädkrona ger felaktiga synliga artefakter vid segmentgränser, öka frustummarginal eller stäng av segmentculling. Detta är inte bevisad GPU-speedup förrän mätning finns.
+
 ### 4.3 Animation: temporalt stabil LOD
 - LOD får inte blinka vid tröskeln när kameran rör sig.
 - Standard: beräkna minsta kameradistans under animationsintervallet för varje träd och välj **samma LOD-nivå på samtliga bildrutor**.
@@ -48,6 +56,7 @@ Open-source-tillägget Forest Turbo ska göra skogsscener med tusentals instanse
 - Varje inställning måste finnas i aktuell 3.5-API och kontrolleras med `hasattr`; inte försök sätta inaktuella 4.x-attribut.
 - Spara ursprungliga värden och kunna återställa dem.
 - Skuggor, AO och transparens är medvetna bildkvalitetsval; i skog kan skuggor också påverka culling utanför synfältet.
+- I **EEVEE 3.5** går det inte att anta att `SceneEEVEE.use_shadows` finns. Skuggprofil styr `Light.use_shadow` och `use_contact_shadow` per använd ljusdatablock, med backup och återställning per datablocknamn. Notera att delade Light-datablock kan påverka flera scener tills profilen återställts.
 - LOD-proxies måste återge varianternas materialindex och lämna source modifier-data orörd. Warn om wind/deformations-modifierare på källträd eftersom råmesh-LOD saknar sådana.
 
 ## 5. Säkerhet och integritet
@@ -59,7 +68,7 @@ Open-source-tillägget Forest Turbo ska göra skogsscener med tusentals instanse
 ## 6. CI och tester
 Snabba tester i samma PR:
 1. Syntax för samtliga Python-filer.
-2. Isolerad ren Python för frustum/union/LOD-beslut.
+2. Isolerad ren Python för frustum/union/LOD/segmentmask-beslut, samt skuggtillståndens backup och återställning.
 3. Blender 3.5 / Bforartists 3.5.1 smoke när binär finns: addon-install, registrering, generering, modifier-noder, 3 000 instanser, framåt- och bakåtrendering 3–10 bildrutor.
 4. Kontrollera statiska source-ID och LOD-attribut över bildrutor.
 5. Kontrollera återställning av EEVEE-profil och `frame_current` vid undantag.
