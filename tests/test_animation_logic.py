@@ -1,5 +1,6 @@
 """Pure Python tests extracted from the real add-on; no bpy runtime assumed."""
 import ast
+import json
 import pathlib
 import unittest
 from types import SimpleNamespace
@@ -9,7 +10,8 @@ TREE = ast.parse(SOURCE.read_text(encoding='utf-8'), filename=str(SOURCE))
 FUNCS = {node.name: node for node in TREE.body if isinstance(node, ast.FunctionDef)}
 selected = [FUNCS[name] for name in (
     '_animation_frames', '_animation_plan',
-    '_snapshot', '_apply_light_shadows')]
+    '_snapshot', '_apply_light_shadows', '_forest_source_materials',
+    '_apply_foliage_alpha_clip', '_restore_foliage_materials')]
 ns = {}
 exec(compile(ast.Module(body=selected, type_ignores=[]), str(SOURCE), 'exec'), ns)
 
@@ -147,6 +149,62 @@ class AnimationTests(unittest.TestCase):
         ns['_apply_light_shadows'](scene, snapshot['lights'], disable=False)
         self.assertTrue(data.use_shadow)
         self.assertTrue(data.use_contact_shadow)
+
+    def test_reversible_alpha_clip_on_source_materials(self):
+        transparent = SimpleNamespace(
+            name='FoliageBLEND', blend_method='BLEND', alpha_threshold=0.25)
+        opaque = SimpleNamespace(
+            name='TrunkOPAQUE', blend_method='OPAQUE', alpha_threshold=0.8)
+        collection = SimpleNamespace(objects=[
+            SimpleNamespace(type='MESH', material_slots=[
+                SimpleNamespace(material=transparent),
+                SimpleNamespace(material=opaque)]),
+            SimpleNamespace(type='MESH', material_slots=[
+                SimpleNamespace(material=transparent)])])
+        scene = {}
+        ns['MATERIAL_BACKUP_KEY'] = '_fake_foliage_backup'
+        ns['json'] = json
+        self.assertEqual(ns['_apply_foliage_alpha_clip'](
+            scene, collection, 0.62), 1)
+        self.assertEqual(transparent.blend_method, 'CLIP')
+        self.assertEqual(transparent.alpha_threshold, 0.62)
+        self.assertEqual(opaque.blend_method, 'OPAQUE')
+        backup = json.loads(scene['_fake_foliage_backup'])
+        self.assertEqual(backup['FoliageBLEND']['blend_method'], 'BLEND')
+        # Converting twice must not overwrite original values.
+        self.assertEqual(ns['_apply_foliage_alpha_clip'](
+            scene, collection, 0.3), 0)
+        restored, missing = ns['_restore_foliage_materials'](
+            scene, {'FoliageBLEND': transparent})
+        self.assertEqual((restored, missing), (1, []))
+        self.assertEqual(transparent.blend_method, 'BLEND')
+        self.assertEqual(transparent.alpha_threshold, 0.25)
+        self.assertNotIn('_fake_foliage_backup', scene)
+
+    def test_foliage_missing_material_keeps_rollback(self):
+        material = SimpleNamespace(
+            name='FoliageBLEND', blend_method='BLEND', alpha_threshold=0.5)
+        collection = SimpleNamespace(objects=[SimpleNamespace(
+            type='MESH', material_slots=[SimpleNamespace(material=material)])])
+        scene = {}
+        ns['MATERIAL_BACKUP_KEY'] = '_fake_foliage_backup'
+        ns['json'] = json
+        ns['_apply_foliage_alpha_clip'](scene, collection, 0.75)
+        restored, missing = ns['_restore_foliage_materials'](scene, {})
+        self.assertEqual(restored, 0)
+        self.assertEqual(missing, ['FoliageBLEND'])
+        self.assertIn('_fake_foliage_backup', scene)
+        restored, missing = ns['_restore_foliage_materials'](
+            scene, {'FoliageBLEND': material})
+        self.assertEqual((restored, missing), (1, []))
+
+    def test_animation_profile_has_persistent_data(self):
+        source = SOURCE.read_text(encoding='utf-8')
+        self.assertIn('use_persistent_data=True', source)
+        self.assertIn("'use_persistent_data'", source)
+        self.assertIn("'use_high_quality_normals'", source)
+        self.assertIn('forest_turbo.foliage_alpha_clip', source)
+        self.assertIn('forest_turbo.foliage_restore', source)
 
     def test_expected_nodes_and_guard_are_in_source(self):
         source = SOURCE.read_text(encoding='utf-8')
