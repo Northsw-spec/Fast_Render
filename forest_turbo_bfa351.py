@@ -24,6 +24,7 @@ from mathutils import Vector
 # Scene custom property (not a global application preference): stored in .blend.
 BACKUP_KEY = "_forest_turbo_eevee_backup_v1"
 MATERIAL_BACKUP_KEY = "_forest_turbo_foliage_backup_v1"
+VIEWPORT_BACKUP_KEY = "_forest_turbo_viewport_backup_v1"
 FOREST_MARKER = "forest_turbo_generated_v1"
 NODE_MARKER = "forest_turbo_node_group_v1"
 PROXY_MARKER = "forest_turbo_lod_collection_v2"
@@ -944,6 +945,144 @@ class FT_OT_FoliageRestore(bpy.types.Operator):
         return {'FINISHED'}
 
 
+VIEWPORT_SHADE_KEYS = ('type', 'light', 'color_type', 'show_shadows',
+                       'show_cavity', 'show_specular_highlight')
+VIEWPORT_OVERLAY_KEYS = ('show_overlays',)
+
+
+def _viewport_snapshot(space):
+    """JSON serializable view settings, not mesh/render engine settings."""
+    return {
+        'shading': {key: getattr(space.shading, key) for key in VIEWPORT_SHADE_KEYS
+                    if hasattr(space.shading, key)},
+        'overlay': {key: getattr(space.overlay, key) for key in VIEWPORT_OVERLAY_KEYS
+                    if hasattr(space.overlay, key)},
+    }
+
+
+def _viewport_apply(space, snapshot):
+    # Set the shading type first so all remaining properties refer to its mode.
+    _apply_values(space.shading, snapshot.get('shading', {}))
+    _apply_values(space.overlay, snapshot.get('overlay', {}))
+
+
+def _viewport_key(screen, area):
+    if screen is None or area is None or area.type != 'VIEW_3D':
+        raise ValueError('Run from a 3D View sidebar')
+    for index, candidate in enumerate(screen.areas):
+        if candidate.as_pointer() == area.as_pointer():
+            return '%s|%d' % (screen.name, index)
+    raise ValueError('3D View not found in current Screen')
+
+
+def _viewport_enable(scene, screen, area, hide_overlays=True, preview_samples=4):
+    """Preserve ALL editor-specific view settings in .blend for restoration.
+
+    The area is identified by its screen/index; changing Blender workspaces or
+    rearranging areas after enabling requires restoring/re-enabling the profile.
+    """
+    key = _viewport_key(screen, area)
+    space = area.spaces.active
+    if space.type != 'VIEW_3D':
+        raise ValueError('Active space is not a 3D View')
+    backup = (json.loads(scene[VIEWPORT_BACKUP_KEY])
+              if VIEWPORT_BACKUP_KEY in scene else {'areas': {}})
+    backup.setdefault('areas', {})
+    if 'taa_samples' not in backup and hasattr(scene.eevee, 'taa_samples'):
+        backup['taa_samples'] = scene.eevee.taa_samples
+    if key not in backup['areas']:
+        backup['areas'][key] = _viewport_snapshot(space)
+    scene[VIEWPORT_BACKUP_KEY] = json.dumps(backup)
+    _viewport_apply(space, {
+        'shading': {'type': 'SOLID', 'light': 'STUDIO',
+                    'color_type': 'MATERIAL', 'show_shadows': False,
+                    'show_cavity': False, 'show_specular_highlight': False},
+        'overlay': {'show_overlays': False if hide_overlays else
+                    space.overlay.show_overlays},
+    })
+    if hasattr(scene.eevee, 'taa_samples'):
+        scene.eevee.taa_samples = preview_samples
+    return key
+
+
+def _viewport_restore(scene, screens):
+    """Restore editor settings; leave unresolved backups for recovery.
+
+    Also restores original Eevee viewport TAA (never F12 samples).
+    """
+    if VIEWPORT_BACKUP_KEY not in scene:
+        return 0, []
+    backup = json.loads(scene[VIEWPORT_BACKUP_KEY])
+    remaining = {}
+    restored = 0
+    for key, snapshot in backup.get('areas', {}).items():
+        try:
+            screen_name, index_text = key.rsplit('|', 1)
+            index = int(index_text)
+            screen = next(s for s in screens if s.name == screen_name)
+            area = screen.areas[index]
+            if area.type != 'VIEW_3D' or area.spaces.active.type != 'VIEW_3D':
+                raise ValueError('Screen layout changed')
+            _viewport_apply(area.spaces.active, snapshot)
+            restored += 1
+        except (StopIteration, IndexError, ValueError, AttributeError,
+                TypeError, RuntimeError) as exc:
+            remaining[key] = snapshot
+            print('[Forest Turbo] Could not restore viewport %s: %s' %
+                  (key, exc))
+    if 'taa_samples' in backup and hasattr(scene.eevee, 'taa_samples'):
+        scene.eevee.taa_samples = backup['taa_samples']
+    if remaining:
+        backup['areas'] = remaining
+        scene[VIEWPORT_BACKUP_KEY] = json.dumps(backup)
+    else:
+        del scene[VIEWPORT_BACKUP_KEY]
+    return restored, sorted(remaining)
+
+
+class FT_OT_ViewportTurbo(bpy.types.Operator):
+    bl_idname = 'forest_turbo.viewport_turbo'
+    bl_label = 'Enable Viewport Turbo'
+    bl_description = 'Switch 3D View to light SOLID shading; lower viewport samples only; no F12 render change'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return bool(context.area and context.area.type == 'VIEW_3D')
+
+    def execute(self, context):
+        try:
+            _viewport_enable(
+                context.scene, context.screen, context.area,
+                hide_overlays=context.scene.forest_turbo.ft_viewport_hide_overlays,
+                preview_samples=context.scene.forest_turbo.ft_viewport_samples)
+        except Exception as exc:
+            self.report({'ERROR'}, 'Viewport Turbo failed: %s' % exc)
+            return {'CANCELLED'}
+        self.report({'INFO'}, 'Viewport Turbo on: F12 rendering remains unchanged')
+        return {'FINISHED'}
+
+
+class FT_OT_ViewportRestore(bpy.types.Operator):
+    bl_idname = 'forest_turbo.viewport_restore'
+    bl_label = 'Restore 3D Views'
+    bl_description = 'Restore original 3D View shading, overlays and Eevee viewport samples'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        try:
+            count, missing = _viewport_restore(context.scene, bpy.data.screens)
+        except Exception as exc:
+            self.report({'ERROR'}, 'Cannot restore 3D Views: %s' % exc)
+            return {'CANCELLED'}
+        if missing:
+            self.report({'WARNING'}, '%d restored, %d views need manual recovery' %
+                        (count, len(missing)))
+        else:
+            self.report({'INFO'}, '%d view(s) restored' % count)
+        return {'FINISHED'}
+
+
 class FT_OT_Generate(bpy.types.Operator):
     bl_idname = 'forest_turbo.generate'
     bl_label = 'Generate / Update Forest'
@@ -1331,6 +1470,12 @@ class FT_PG_Properties(bpy.types.PropertyGroup):
     ft_viewport_proxy_only: BoolProperty(
         name='Viewport: Always Use Low LOD', default=True,
         description='Show low-poly instanced tree models in 3D View when LOD proxies exist, without changing F12 rendering')
+    ft_viewport_hide_overlays: BoolProperty(
+        name='Hide Overlays in Turbo View', default=True,
+        description='Toggle overlay visibility while fast Solid shading is active, then restore it')
+    ft_viewport_samples: IntProperty(
+        name='EEVEE View Samples', default=4, min=1, max=32,
+        description='Viewport-only EEVEE samples. Final rendering uses taa_render_samples unchanged')
     ft_alpha_clip_threshold: FloatProperty(
         name='Foliage Clip Threshold', default=0.5,
         min=0.0, max=1.0, subtype='FACTOR',
@@ -1400,6 +1545,11 @@ class FT_PT_Panel(bpy.types.Panel):
         viewport_box.prop(s, 'ft_preview_stride')
         viewport_box.prop(s, 'ft_viewport_proxy_only')
         viewport_box.label(text='Rebuild after changing instance options.')
+        viewport_box.prop(s, 'ft_viewport_samples')
+        viewport_box.prop(s, 'ft_viewport_hide_overlays')
+        viewport_box.operator('forest_turbo.viewport_turbo', icon='SHADING_SOLID')
+        viewport_box.operator('forest_turbo.viewport_restore', icon='LOOP_BACK')
+        viewport_box.label(text='SOLID Turbo changes only the 3D editor.')
         layout.prop(s, 'ft_animation_enabled')
         if s.ft_animation_enabled:
             row = layout.row(align=True)
@@ -1475,7 +1625,8 @@ class FT_PT_Panel(bpy.types.Panel):
 CLASSES = (
     FT_PG_Properties, FT_OT_Generate, FT_OT_ProfileSuper, FT_OT_OptimizeShot,
     FT_OT_OptimizeAnimation, FT_OT_RestoreAllTrees, FT_OT_ProfileAnimation,
-    FT_OT_FoliageClip, FT_OT_FoliageRestore, FT_OT_ProfileFast,
+    FT_OT_FoliageClip, FT_OT_FoliageRestore, FT_OT_ViewportTurbo,
+    FT_OT_ViewportRestore, FT_OT_ProfileFast,
     FT_OT_ProfileBalanced, FT_OT_ProfileRestore, FT_OT_Demo,
     FT_PT_Panel,
 )
