@@ -52,6 +52,28 @@ The add-on only sets settings available in the 3.5 EEVEE API. **Restore EEVEE Se
 - **NOT YET RUNTIME-VERIFIED in Bforartists 3.5.1.** Python syntax/logic tests are not a Blender geometry-node API or GPU render test.
 - **NO measured final-render speedup** is available yet. Do not confuse lower resolution or fewer EEVEE samples with an apples-to-apples algorithmic performance gain.
 
+## Reproducible tests in Bforartists 3.5.1
+
+The repository includes two scripts that **must be run locally inside the actual application**:
+
+```bash
+# Use a new/disposable .blend; does not need a saved scene
+bforartists -b --python scripts/smoke_bfa351.py
+
+# With GPU rendering also checked
+FT_SMOKE_RENDER=1 bforartists -b --python scripts/smoke_bfa351.py
+
+# Open your actual forest file and measure 10 frames
+bforartists -b forest.blend --python scripts/benchmark_animation.py
+
+# Optional custom output and frame count
+FT_BENCH_FRAMES=20 FT_BENCH_OUT=/tmp/fast.json bforartists -b forest.blend --python scripts/benchmark_animation.py
+```
+
+On Windows use the Bforartists executable path and set environment variables accordingly. `smoke_bfa351.py` creates temporary demo objects in memory; run it only against a disposable project. `benchmark_animation.py` restores the starting frame and produces a JSON containing per-frame elapsed times, median, p95 and render settings.
+
+A meaningful **algorithmic** speedup test uses identical EEVEE samples, resolution, shadows and effects before/after, with the same camera movement and GPU. Lowering samples/resolution is a separate **quality-for-speed** comparison. Neither test has yet been run in real Bforartists during this development session.
+
 ## Known limitations
 
 - Animated/source mesh deformation (e.g. wind modifiers) is not propagated to automatically decimated proxies; source `Collection Info` can still be animated, but check visually.
