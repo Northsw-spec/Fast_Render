@@ -1,0 +1,114 @@
+"""Pure Python tests extracted from the real add-on; no bpy runtime assumed."""
+import ast
+import pathlib
+import unittest
+from types import SimpleNamespace
+
+SOURCE = pathlib.Path(__file__).resolve().parents[1] / 'forest_turbo_bfa351.py'
+TREE = ast.parse(SOURCE.read_text(encoding='utf-8'), filename=str(SOURCE))
+FUNCS = {node.name: node for node in TREE.body if isinstance(node, ast.FunctionDef)}
+selected = [FUNCS[name] for name in ('_animation_frames', '_animation_plan')]
+ns = {}
+exec(compile(ast.Module(body=selected, type_ignores=[]), str(SOURCE), 'exec'), ns)
+
+
+class Vec:
+    def __init__(self, x):
+        self.x = x
+    def __sub__(self, other):
+        return Vec(self.x - other.x)
+    @property
+    def length(self):
+        return abs(self.x)
+    def __iter__(self):
+        yield self.x
+
+
+class Scene:
+    def __init__(self):
+        self.frame_start = 1
+        self.frame_end = 3
+        self.frame_current = 42
+        self.frame_subframe = 0.25
+        self.camera = SimpleNamespace(
+            matrix_world=SimpleNamespace(translation=Vec(0.0)),
+            data=SimpleNamespace(type='PERSP'))
+    def frame_set(self, frame, subframe=0.0):
+        self.frame_current = frame
+        self.frame_subframe = subframe
+        self.camera.matrix_world.translation = Vec(10.0 * frame)
+
+
+class AnimationTests(unittest.TestCase):
+    def setUp(self):
+        self.scene = Scene()
+        self.points = [Vec(10.0), Vec(100.0), Vec(300.0)]
+        self.settings = SimpleNamespace(
+            ft_animation_step=1, ft_scale_max=1.0,
+            ft_lod_distance=50.0, ft_animation_lod_guard=10.0)
+        ns['_max_tree_radius'] = lambda *_: 5.0
+
+    def test_end_frame_always_included(self):
+        self.assertEqual(ns['_animation_frames'](1, 10, 4), [1, 5, 9, 10])
+        self.assertEqual(ns['_animation_frames'](1, 10, 3), [1, 4, 7, 10])
+        self.assertEqual(ns['_animation_frames'](4, 4, 1), [4])
+        with self.assertRaises(ValueError):
+            ns['_animation_frames'](5, 4, 1)
+
+    def test_union_and_fixed_lod(self):
+        def camera_cull(scene, points, *_):
+            idx = scene.frame_current - 1
+            return [points[idx]], {}
+        ns['_camera_cull'] = camera_cull
+        points, ids, flags, counts, frames = ns['_animation_plan'](
+            self.scene, self.points, None, self.settings, True)
+        self.assertEqual([p.x for p in points], [10, 100, 300])
+        self.assertEqual(ids, [0, 1, 2])
+        self.assertEqual(flags, [False, True, True])
+        self.assertEqual(frames, 3)
+        self.assertEqual(counts['outside'], 0)
+        self.assertEqual(self.scene.frame_current, 42)
+        self.assertEqual(self.scene.frame_subframe, 0.25)
+
+    def test_pruning_is_union_not_intersection(self):
+        ns['_camera_cull'] = lambda sc, pts, *_: (
+            [pts[0]] if sc.frame_current == 1 else [], {})
+        _, ids, flags, counts, _ = ns['_animation_plan'](
+            self.scene, self.points, None, self.settings, True)
+        self.assertEqual(ids, [0])
+        self.assertEqual(counts['outside'], 2)
+        self.assertEqual(flags, [False])
+
+    def test_restores_frame_when_culling_fails(self):
+        def fail(*_):
+            raise RuntimeError('simulated Bforartists evaluation failure')
+        ns['_camera_cull'] = fail
+        with self.assertRaisesRegex(RuntimeError, 'simulated'):
+            ns['_animation_plan'](self.scene, self.points, None, self.settings, True)
+        self.assertEqual((self.scene.frame_current, self.scene.frame_subframe), (42, 0.25))
+
+    def test_guard_does_not_prune_when_disabled(self):
+        ns['_camera_cull'] = lambda *_: self.fail('unexpected camera cull')
+        _, ids, flags, _, _ = ns['_animation_plan'](
+            self.scene, self.points, None, self.settings, False)
+        self.assertEqual(ids, [0, 1, 2])
+        self.assertEqual(flags, [False, True, True])
+
+    def test_anti_hang_limit(self):
+        self.scene.frame_end = 200000
+        with self.assertRaisesRegex(ValueError, '12M'):
+            ns['_animation_plan'](self.scene, self.points * 30, None,
+                                  self.settings, True)
+
+    def test_expected_nodes_and_guard_are_in_source(self):
+        source = SOURCE.read_text(encoding='utf-8')
+        self.assertIn("tree_id.outputs['Attribute'], node.inputs['ID']", source)
+        self.assertIn("'ft_lod_far'", source)
+        self.assertIn("'forest_turbo.optimize_animation'", source)
+        self.assertIn('fixed_lod=fixed_lod_flags is not None', source)
+        self.assertIn('Use Optimize Animation, not static shot', source)
+        self.assertIn("'BLENDER_EEVEE'", source)
+
+
+if __name__ == '__main__':
+    unittest.main()
