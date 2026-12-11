@@ -1,5 +1,6 @@
 """Pure Python tests extracted from the real add-on; no bpy runtime assumed."""
 import ast
+from array import array
 import json
 import pathlib
 import unittest
@@ -15,7 +16,8 @@ selected = [FUNCS[name] for name in (
     '_animation_culling_policy', '_viewport_snapshot', '_viewport_apply',
     '_viewport_key', '_viewport_enable', '_viewport_restore',
     '_apply_values', '_update_viewport_stride', '_segment_usage',
-    '_enable_persistent_only')]
+    '_enable_persistent_only', '_write_point_vertices',
+    '_write_int_point_attribute')]
 ns = {}
 exec(compile(ast.Module(body=selected, type_ignores=[]), str(SOURCE), 'exec'), ns)
 
@@ -350,6 +352,40 @@ class AnimationTests(unittest.TestCase):
         self.assertIn("near_gate.operation = 'AND'", source)
         self.assertIn("far_gate.operation = 'OR'", source)
         self.assertIn("links.new(viewport_id.outputs['Attribute'], mod.inputs[0])", source)
+
+    def test_bulk_mesh_and_point_attributes_use_foreach_set(self):
+        class FakeCollection:
+            def __init__(self):
+                self.values = []
+                self.attribute_name = None
+                self.size = None
+            def foreach_set(self, field, values):
+                self.attribute_name = field
+                self.values = list(values)
+            def add(self, n):
+                self.size = n
+        class FakeAttributes:
+            def __init__(self):
+                self.created = {}
+            def new(self, name, data_type, domain):
+                assert data_type == 'INT' and domain == 'POINT'
+                result = SimpleNamespace(data=FakeCollection())
+                self.created[name] = result
+                return result
+        mesh = SimpleNamespace(vertices=FakeCollection(),
+                               attributes=FakeAttributes())
+        ns['array'] = array
+        ns['_write_point_vertices'](
+            mesh, [(1.0, 2.0, 3.0), (4.0, 5.0, 6.0)])
+        self.assertEqual(mesh.vertices.size, 2)
+        self.assertEqual(mesh.vertices.attribute_name, 'co')
+        self.assertEqual(mesh.vertices.values, [1, 2, 3, 4, 5, 6])
+        ns['_write_int_point_attribute'](
+            mesh, 'ft_tree_id', iter([5, 7]))
+        self.assertEqual(mesh.attributes.created['ft_tree_id'].data.values,
+                         [5, 7])
+        self.assertEqual(
+            mesh.attributes.created['ft_tree_id'].data.attribute_name, 'value')
 
     def test_persistent_only_keeps_f12_quality_and_restores_backup(self):
         class FakeScene(dict):
