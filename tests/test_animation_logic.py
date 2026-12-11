@@ -14,7 +14,7 @@ selected = [FUNCS[name] for name in (
     '_apply_foliage_alpha_clip', '_restore_foliage_materials',
     '_animation_culling_policy', '_viewport_snapshot', '_viewport_apply',
     '_viewport_key', '_viewport_enable', '_viewport_restore',
-    '_apply_values')]
+    '_apply_values', '_update_viewport_stride')]
 ns = {}
 exec(compile(ast.Module(body=selected, type_ignores=[]), str(SOURCE), 'exec'), ns)
 
@@ -63,9 +63,10 @@ class AnimationTests(unittest.TestCase):
             ns['_animation_frames'](5, 4, 1)
 
     def test_union_and_fixed_lod(self):
-        def camera_cull(scene, points, *_):
+        def camera_cull(scene, points, *_, **kwargs):
             idx = scene.frame_current - 1
-            return [points[idx]], {}
+            self.assertTrue(kwargs.get('return_indices'))
+            return [idx], {}
         ns['_camera_cull'] = camera_cull
         points, ids, flags, counts, frames, masks, span = ns['_animation_plan'](
             self.scene, self.points, None, self.settings, True)
@@ -80,8 +81,8 @@ class AnimationTests(unittest.TestCase):
         self.assertEqual(self.scene.frame_subframe, 0.25)
 
     def test_pruning_is_union_not_intersection(self):
-        ns['_camera_cull'] = lambda sc, pts, *_: (
-            [pts[0]] if sc.frame_current == 1 else [], {})
+        ns['_camera_cull'] = lambda sc, pts, *_, **kwargs: (
+            [0] if sc.frame_current == 1 else [], {})
         _, ids, flags, counts, _, _, _ = ns['_animation_plan'](
             self.scene, self.points, None, self.settings, True)
         self.assertEqual(ids, [0])
@@ -104,8 +105,8 @@ class AnimationTests(unittest.TestCase):
         self.assertEqual(flags, [False, True, True])
 
     def test_temporal_segment_masks_track_each_frame(self):
-        def camera_cull(scene, points, *_):
-            return [points[scene.frame_current - 1]], {}
+        def camera_cull(scene, points, *_, **kwargs):
+            return [scene.frame_current - 1], {}
         ns['_camera_cull'] = camera_cull
         _, ids, _, _, _, masks, span = ns['_animation_plan'](
             self.scene, self.points, None, self.settings, True, segmented=True)
@@ -115,7 +116,7 @@ class AnimationTests(unittest.TestCase):
 
     def test_temporal_mask_fits_exactly_sixteen_bits(self):
         self.scene.frame_end = 250
-        ns['_camera_cull'] = lambda sc, pts, *_: ([pts[0]], {})
+        ns['_camera_cull'] = lambda sc, pts, *_, **kwargs: ([0], {})
         _, ids, _, _, _, masks, span = ns['_animation_plan'](
             self.scene, self.points, None, self.settings, True, segmented=True)
         self.assertEqual(ids, [0])
@@ -224,6 +225,49 @@ class AnimationTests(unittest.TestCase):
             scene, allow_shadow_culling=True)[0])
         scene.render.use_motion_blur = False
         self.assertEqual(ns['_animation_culling_policy'](scene), (True, None))
+
+    def test_temporal_pruning_preserves_duplicate_location_ids(self):
+        points = [Vec(10.0), Vec(10.0), Vec(20.0)]
+        def indices(scene, pts, *_, **kwargs):
+            return ([0, 1] if scene.frame_current == 1 else [2]), {}
+        ns['_camera_cull'] = indices
+        filtered, ids, _, counts, frames, masks, span = ns['_animation_plan'](
+            self.scene, points, None, self.settings, True, segmented=True)
+        self.assertEqual(ids, [0, 1, 2])
+        self.assertEqual([p.x for p in filtered], [10.0, 10.0, 20.0])
+        self.assertEqual(masks, [1, 1, 6])
+        self.assertEqual(counts['outside'], 0)
+
+    def test_skips_lod_calculation_when_proxies_are_not_used(self):
+        ns['_camera_cull'] = lambda sc, pts, *_, **kw: ([0], {})
+        _, ids, lod, _, _, _, _ = ns['_animation_plan'](
+            self.scene, self.points, None, self.settings, True,
+            compute_lod=False)
+        self.assertEqual(ids, [0])
+        self.assertIsNone(lod)
+
+    def test_viewport_stride_updates_node_without_tree_regeneration(self):
+        class FakeObject(dict):
+            def __init__(self, modifiers):
+                super().__init__(forest_turbo_generated_v1=True)
+                self.modifiers = modifiers
+        input_socket = SimpleNamespace(default_value=8)
+        node = SimpleNamespace(bl_idname='ShaderNodeMath',
+                               inputs=[None, input_socket])
+        group = SimpleNamespace(nodes={'FT_VIEWPORT_STRIDE': node})
+        modifier = {'forest_turbo_modifier': True}
+        class FakeMod(dict):
+            type = 'NODES'
+            node_group = group
+        mod = FakeMod(modifier)
+        owner = SimpleNamespace(ft_output=FakeObject([mod]),
+                                ft_preview_stride=17)
+        ns['FOREST_MARKER'] = 'forest_turbo_generated_v1'
+        ns['_update_viewport_stride'](owner, None)
+        self.assertEqual(input_socket.default_value, 17)
+        owner.ft_preview_stride = 1
+        ns['_update_viewport_stride'](owner, None)
+        self.assertEqual(input_socket.default_value, 1)
 
     def test_viewport_profile_is_reversible_and_does_not_change_f12(self):
         class SceneDict(dict):
