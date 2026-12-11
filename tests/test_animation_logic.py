@@ -7,7 +7,9 @@ from types import SimpleNamespace
 SOURCE = pathlib.Path(__file__).resolve().parents[1] / 'forest_turbo_bfa351.py'
 TREE = ast.parse(SOURCE.read_text(encoding='utf-8'), filename=str(SOURCE))
 FUNCS = {node.name: node for node in TREE.body if isinstance(node, ast.FunctionDef)}
-selected = [FUNCS[name] for name in ('_animation_frames', '_animation_plan')]
+selected = [FUNCS[name] for name in (
+    '_animation_frames', '_animation_plan',
+    '_snapshot', '_apply_light_shadows')]
 ns = {}
 exec(compile(ast.Module(body=selected, type_ignores=[]), str(SOURCE), 'exec'), ns)
 
@@ -126,6 +128,25 @@ class AnimationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '12M'):
             ns['_animation_plan'](self.scene, self.points * 30, None,
                                   self.settings, True)
+
+    def test_eevee_35_light_shadow_backup_and_restore(self):
+        data = SimpleNamespace(
+            name='SunShared', use_shadow=True, use_contact_shadow=True)
+        light = SimpleNamespace(type='LIGHT', data=data)
+        scene = SimpleNamespace(
+            objects=[light, light], render=SimpleNamespace(engine='BLENDER_EEVEE'),
+            eevee=SimpleNamespace(taa_render_samples=64))
+        ns['EEVEE_KEYS'] = ('taa_render_samples',)
+        ns['RENDER_KEYS'] = ('resolution_percentage',)
+        snapshot = ns['_snapshot'](scene)
+        self.assertEqual(snapshot['lights']['SunShared'],
+                         {'use_shadow': True, 'use_contact_shadow': True})
+        ns['_apply_light_shadows'](scene, snapshot['lights'], disable=True)
+        self.assertFalse(data.use_shadow)
+        self.assertFalse(data.use_contact_shadow)
+        ns['_apply_light_shadows'](scene, snapshot['lights'], disable=False)
+        self.assertTrue(data.use_shadow)
+        self.assertTrue(data.use_contact_shadow)
 
     def test_expected_nodes_and_guard_are_in_source(self):
         source = SOURCE.read_text(encoding='utf-8')
