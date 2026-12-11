@@ -2,10 +2,10 @@
 bl_info = {
     "name": "Forest Turbo - Bforartists 3.5.1",
     "author": "OpenAI",
-    "version": (2, 0, 0),
+    "version": (2, 1, 0),
     "blender": (3, 5, 0),
     "location": "3D View > Sidebar (N) > Forest Turbo",
-    "description": "Fast forests with instancing, automatic distant LOD and EEVEE 3.5 presets",
+    "description": "Animation-stable instanced forests, conservative camera-path culling and EEVEE 3.5 presets",
     "category": "Object",
 }
 
@@ -57,7 +57,7 @@ def _new_random(nodes, data_type, seed, minimum, maximum, loc):
     return node
 
 
-def _build_nodes(settings, source_collection, proxy_collection=None, camera=None):
+def _build_nodes(settings, source_collection, proxy_collection=None, camera=None, fixed_lod=False):
     """One shared point cloud; no Realize Instances; two LOD tiers when enabled."""
     group = bpy.data.node_groups.new('Forest Turbo | Adaptive Instanced Trees', 'GeometryNodeTree')
     group[NODE_MARKER] = True
@@ -120,6 +120,15 @@ def _build_nodes(settings, source_collection, proxy_collection=None, camera=None
         links.new(spin.outputs['Value'], rot.inputs['Z'])
         size = _new_random(nodes, 'FLOAT', settings.ft_seed + 401,
                            settings.ft_scale_min, settings.ft_scale_max, (80, -740))
+        # Stable point identity is essential: pruning must not re-randomize
+        # species, scale and orientation for all surviving points.
+        tree_id = nodes.new('GeometryNodeInputNamedAttribute')
+        tree_id.data_type = 'INT'
+        tree_id.inputs['Name'].default_value = 'ft_tree_id'
+        tree_id.location = (-180, -600)
+        for node in (choice, spin, size):
+            links.new(tree_id.outputs['Attribute'], node.inputs['ID'])
+
         uniform = nodes.new('ShaderNodeCombineXYZ')
         uniform.location = (310, -690)
         for coord in ('X', 'Y', 'Z'):
@@ -139,31 +148,52 @@ def _build_nodes(settings, source_collection, proxy_collection=None, camera=None
             return inst
 
         if proxy_collection is not None:
-            if camera is None:
-                raise ValueError('Adaptive LOD needs an active camera')
-            caminfo = nodes.new('GeometryNodeObjectInfo')
-            caminfo.location = (-240, -950)
-            caminfo.inputs['Object'].default_value = camera
-            position = nodes.new('GeometryNodeInputPosition')
-            position.location = (-250, -760)
-            distance = nodes.new('ShaderNodeVectorMath')
-            distance.operation = 'DISTANCE'
-            distance.location = (-20, -900)
-            links.new(position.outputs['Position'], distance.inputs[0])
-            links.new(caminfo.outputs['Location'], distance.inputs[1])
-            near_test = nodes.new('ShaderNodeMath')
-            near_test.operation = 'LESS_THAN'
-            near_test.inputs[1].default_value = settings.ft_lod_distance
-            near_test.location = (200, -900)
-            links.new(distance.outputs['Value'], near_test.inputs[0])
-            invert = nodes.new('FunctionNodeBooleanMath')
-            invert.operation = 'NOT'
-            invert.location = (430, -900)
-            links.new(near_test.outputs[0], invert.inputs[0])
+            if not fixed_lod and camera is None:
+                raise ValueError('Dynamic LOD needs an active camera')
+            if fixed_lod:
+                # The per-tree decision is calculated once across the WHOLE
+                # animation. No per-frame threshold crossing or LOD popping.
+                lod_attr = nodes.new('GeometryNodeInputNamedAttribute')
+                lod_attr.data_type = 'INT'
+                lod_attr.inputs['Name'].default_value = 'ft_lod_far'
+                lod_attr.location = (-230, -900)
+                far_test = nodes.new('ShaderNodeMath')
+                far_test.operation = 'GREATER_THAN'
+                far_test.inputs[1].default_value = 0.5
+                far_test.location = (40, -900)
+                links.new(lod_attr.outputs['Attribute'], far_test.inputs[0])
+                near_test = nodes.new('FunctionNodeBooleanMath')
+                near_test.operation = 'NOT'
+                near_test.location = (290, -900)
+                links.new(far_test.outputs[0], near_test.inputs[0])
+                near_selection = near_test.outputs[0]
+                far_selection = far_test.outputs[0]
+            else:
+                caminfo = nodes.new('GeometryNodeObjectInfo')
+                caminfo.location = (-240, -950)
+                caminfo.inputs['Object'].default_value = camera
+                position = nodes.new('GeometryNodeInputPosition')
+                position.location = (-250, -760)
+                distance = nodes.new('ShaderNodeVectorMath')
+                distance.operation = 'DISTANCE'
+                distance.location = (-20, -900)
+                links.new(position.outputs['Position'], distance.inputs[0])
+                links.new(caminfo.outputs['Location'], distance.inputs[1])
+                near_test = nodes.new('ShaderNodeMath')
+                near_test.operation = 'LESS_THAN'
+                near_test.inputs[1].default_value = settings.ft_lod_distance
+                near_test.location = (200, -900)
+                links.new(distance.outputs['Value'], near_test.inputs[0])
+                invert = nodes.new('FunctionNodeBooleanMath')
+                invert.operation = 'NOT'
+                invert.location = (430, -900)
+                links.new(near_test.outputs[0], invert.inputs[0])
+                near_selection = near_test.outputs[0]
+                far_selection = invert.outputs[0]
 
-            near_inst = add_instances(source, (610, 380), near_test.outputs[0])
+            near_inst = add_instances(source, (610, 380), near_selection)
             proxy = collection_info(proxy_collection, (100, -90))
-            far_inst = add_instances(proxy, (610, 90), invert.outputs[0])
+            far_inst = add_instances(proxy, (610, 90), far_selection)
             join = nodes.new('GeometryNodeJoinGeometry')
             join.location = (880, 320)
             links.new(near_inst.outputs['Instances'], join.inputs['Geometry'])
@@ -413,8 +443,64 @@ def _camera_cull(scene, points, sources, settings):
     return kept, counts
 
 
+def _animation_frames(start, end, step):
+    """Include the end frame even if step does not divide the range."""
+    if step < 1 or end < start:
+        raise ValueError('Invalid animation frame interval')
+    frames = list(range(start, end + 1, step))
+    if frames[-1] != end:
+        frames.append(end)
+    return frames
+
+
+def _animation_plan(scene, points, sources, settings, use_pruning):
+    """Precompute conservative animation-wide visibility and fixed per-tree LOD.
+
+    Reused by all rendered frames. No frame-change handler or per-frame rebuild.
+    Sampling integer frames with motion blur OFF is the supported safe path.
+    """
+    frames = _animation_frames(scene.frame_start, scene.frame_end,
+                               settings.ft_animation_step)
+    operations = len(frames) * len(points)
+    if operations > 12000000:
+        raise ValueError('Animation analysis exceeds 12M point-frames; reduce trees or increase sampling step')
+    if not scene.camera:
+        raise ValueError('Animation analysis requires a scene camera')
+    previous_frame = scene.frame_current
+    previous_subframe = scene.frame_subframe
+    radius = _max_tree_radius(sources, settings.ft_scale_max)
+    minimum_distances = [float('inf')] * len(points)
+    retained = set() if use_pruning else set(range(len(points)))
+    indices = {tuple(p): i for i, p in enumerate(points)}
+    try:
+        for frame in frames:
+            scene.frame_set(frame)
+            camera = scene.camera
+            if camera is None or camera.data.type not in {'PERSP', 'ORTHO'}:
+                raise ValueError('Camera must stay perspective or orthographic over animation')
+            origin = camera.matrix_world.translation
+            for i, point in enumerate(points):
+                d = (point - origin).length
+                if d < minimum_distances[i]:
+                    minimum_distances[i] = d
+            if use_pruning:
+                visible, _ = _camera_cull(scene, points, sources, settings)
+                retained.update(indices[tuple(p)] for p in visible)
+    finally:
+        scene.frame_set(previous_frame, subframe=previous_subframe)
+    selected_ids = sorted(retained)
+    filtered = [points[i] for i in selected_ids]
+    # Keep detailed tree if it EVER approaches the transition. A guard radius
+    # stops crowns near the threshold from being over-simplified.
+    cutoff = settings.ft_lod_distance + radius + settings.ft_animation_lod_guard
+    far_flags = [minimum_distances[i] > cutoff for i in selected_ids]
+    counts = dict(outside=len(points) - len(selected_ids), tiny=0, distant=0)
+    return filtered, selected_ids, far_flags, counts, len(frames)
+
+
 def _create_or_update_forest(context, points, source_collection, settings,
-                             proxy_collection=None, counts=None):
+                             proxy_collection=None, counts=None, point_ids=None,
+                             fixed_lod_flags=None):
     scene = context.scene
     old = settings.ft_output
     if old and not old.get(FOREST_MARKER):
@@ -424,8 +510,22 @@ def _create_or_update_forest(context, points, source_collection, settings,
     group = None
     try:
         mesh.from_pydata([tuple(p) for p in points], [], [])
+        # Blender 3.5 point-domain INT attributes survive node evaluation.
+        ids = point_ids if point_ids is not None else list(range(len(points)))
+        if len(ids) != len(points):
+            raise ValueError('Point ID length mismatch')
+        id_attr = mesh.attributes.new('ft_tree_id', 'INT', 'POINT')
+        for index, value in enumerate(ids):
+            id_attr.data[index].value = int(value)
+        if fixed_lod_flags is not None:
+            if len(fixed_lod_flags) != len(points):
+                raise ValueError('Stable LOD length mismatch')
+            lod_attr = mesh.attributes.new('ft_lod_far', 'INT', 'POINT')
+            for index, value in enumerate(fixed_lod_flags):
+                lod_attr.data[index].value = int(bool(value))
         mesh.update()
-        group = _build_nodes(settings, source_collection, proxy_collection, scene.camera)
+        group = _build_nodes(settings, source_collection, proxy_collection,
+                             scene.camera, fixed_lod=fixed_lod_flags is not None)
     except Exception:
         if group is not None and group.users == 0:
             bpy.data.node_groups.remove(group)
@@ -459,6 +559,10 @@ def _create_or_update_forest(context, points, source_collection, settings,
     obj['ft_instances'] = len(points)
     obj['ft_source_collection'] = source_collection.name
     obj['ft_lod_enabled'] = bool(proxy_collection is not None)
+    obj['ft_temporally_fixed_lod'] = bool(fixed_lod_flags is not None)
+    obj['ft_animation_range'] = (
+        '%d-%d' % (scene.frame_start, scene.frame_end)
+        if settings.ft_animation_enabled else 'single-shot')
     if counts:
         obj['ft_cull_outside'] = counts['outside']
         obj['ft_cull_tiny'] = counts['tiny']
@@ -596,11 +700,25 @@ class FT_OT_Generate(bpy.types.Operator):
             points = _sample_points(s, terrain, context.evaluated_depsgraph_get())
             before = len(points)
             counts = dict(outside=0, tiny=0, distant=0)
-            if s.ft_camera_cull or s.ft_min_pixels_enabled or s.ft_render_distance_enabled:
-                points, counts = _camera_cull(scene, points, sources, s)
+            point_ids = list(range(len(points)))
+            fixed_flags = None
+            if s.ft_animation_enabled:
+                need_pruning = (s.ft_camera_cull or s.ft_min_pixels_enabled or
+                                s.ft_render_distance_enabled)
+                points, point_ids, fixed_flags, counts, sampled = _animation_plan(
+                    scene, points, sources, s, need_pruning)
+                print('[Forest Turbo] Animation inspected %d frames; %d preserved trees' %
+                      (sampled, len(points)))
+            elif s.ft_camera_cull or s.ft_min_pixels_enabled or s.ft_render_distance_enabled:
+                retained, counts = _camera_cull(scene, points, sources, s)
+                lookup = {tuple(p): i for i, p in enumerate(points)}
+                points = retained
+                point_ids = [lookup[tuple(p)] for p in points]
             if lod_worthwhile:
                 new_proxy = _build_proxy_collection(context, sources, s)
-            result = _create_or_update_forest(context, points, sources, s, new_proxy, counts)
+            result = _create_or_update_forest(context, points, sources, s, new_proxy,
+                                              counts, point_ids,
+                                              fixed_flags if lod_worthwhile else None)
             s.ft_lod_collection = new_proxy
             if old_proxy and old_proxy != new_proxy:
                 _cleanup_proxy_collection(old_proxy)
@@ -876,8 +994,15 @@ class FT_PG_Properties(bpy.types.PropertyGroup):
                                              description='Hard distance cutoff; can remove distant forest and shadows')
     ft_render_max_distance: FloatProperty(name='Maximum Depth', default=500.0,
                                           min=1.0, max=100000.0, subtype='DISTANCE')
-    ft_camera_cull: BoolProperty(name='Camera Culling (Static)', default=False,
-                                 description='Keep only points visible in CURRENT camera; regenerate after camera moves')
+    ft_camera_cull: BoolProperty(name='Camera Path Culling', default=False,
+                                 description='Animation: union across all sampled frames; still: current frame only')
+    ft_animation_enabled: BoolProperty(name='Animation-safe Mode', default=True,
+                                       description='Sample camera path; preserve tree IDs and use fixed LOD for all frames')
+    ft_animation_step: IntProperty(name='Sample Every Nth Frame', default=1, min=1, max=200,
+                                   description='1 is safest. Larger values may miss trees during fast camera motion')
+    ft_animation_lod_guard: FloatProperty(name='LOD Transition Guard', default=10.0,
+                                          min=0.0, max=1000.0, subtype='DISTANCE',
+                                          description='Keep full detail within this extra radius of LOD threshold')
     ft_cull_margin: FloatProperty(name='Culling Margin', default=0.15, min=0.0, max=2.0,
                                   description='Extra normalized screen margin to retain edge trees and nearby shadows')
 
@@ -905,6 +1030,13 @@ class FT_PT_Panel(bpy.types.Panel):
         row.prop(s, 'ft_spacing')
         row.prop(s, 'ft_max_slope')
         layout.prop(s, 'ft_preview_stride')
+        layout.prop(s, 'ft_animation_enabled')
+        if s.ft_animation_enabled:
+            row = layout.row(align=True)
+            row.prop(s, 'ft_animation_step')
+            row.prop(s, 'ft_animation_lod_guard')
+            if s.ft_animation_step != 1:
+                layout.label(text='Warning: frame skipping may miss moving camera views!', icon='ERROR')
 
         lod_box = layout.box()
         lod_box.label(text='Real final-render acceleration', icon='MOD_DECIM')
@@ -932,14 +1064,19 @@ class FT_PT_Panel(bpy.types.Panel):
 
         box = layout.box()
         box.label(text='EEVEE 3.5 profiles (restore available)', icon='RENDER_STILL')
-        box.operator('forest_turbo.optimize_shot', icon='CAMERA_DATA')
+        if s.ft_animation_enabled:
+            box.operator('forest_turbo.optimize_animation', icon='CAMERA_DATA')
+        else:
+            box.operator('forest_turbo.optimize_shot', icon='CAMERA_DATA')
         box.operator('forest_turbo.profile_super', icon='PLAY')
         row = box.row(align=True)
         row.operator('forest_turbo.profile_fast', icon='PLAY')
         row.operator('forest_turbo.profile_balanced', icon='SHADING_RENDERED')
         box.operator('forest_turbo.profile_restore', icon='LOOP_BACK')
         box.label(text='SUPER: 50% size, 8 samples, no shadows.')
-        box.label(text='Camera pruning: regenerate after moving camera.')
+        box.label(text='Re-optimize after camera path / frame range changes.')
+        if s.ft_animation_enabled:
+            box.label(text='Fixed LOD across the whole animation; no mesh popping.')
         layout.separator()
         layout.operator('forest_turbo.demo', icon='MESH_GRID')
         layout.label(text='Full geometry near; simplified LOD far.')
