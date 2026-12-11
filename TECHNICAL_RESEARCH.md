@@ -26,6 +26,16 @@ Date: 2026-12-11. Scope: **Bforartists 3.5.1**, not EEVEE Next/Blender 4.x+. The
 | [Blender 3.5 Geometry Nodes instances manual](https://docs.blender.org/manual/en/3.5/modeling/geometry_nodes/instances.html) | Instanced geometry can share source instead of duplicating all polygons | No `Realize Instances`, low-poly source variants remain shared |
 | [Blender 3.5 Simplify manual](https://docs.blender.org/manual/id/3.5/render/cycles/render_settings/simplify.html) | Simplify can reduce subdivision and other scene-wide rendering complexity | **Not activated** automatically by a viewport-only profile because it may change F12 quality |
 
+### Efficient point-cloud construction in Blender 3.5
+
+Blender 3.5's official [`bpy_prop_collection.foreach_set` documentation](https://docs.blender.org/api/3.5/bpy.types.bpy_prop_collection.html) describes fast bulk access to numeric mesh attributes, and [MeshVertices.add](https://docs.blender.org/api/3.0/bpy.types.MeshVertices.html) can allocate vertices without looping through object operators. In PR #1 the forest point-mesh builder now:
+
+- Allocates a vertex-only mesh using `mesh.vertices.add(count)`.
+- Writes flat single-precision coordinates with `mesh.vertices.foreach_set('co', array('f', ...))`.
+- Writes `ft_tree_id`, `ft_lod_far` and `ft_chunk_mask` integer attributes through `attr.data.foreach_set('value', ...)`.
+
+This removes hundreds or thousands of Python→RNA boundary calls during regeneration, especially relevant to tens of thousands of points. It optimizes **construction and data transfer**, not a proven decrease in per-frame EEVEE GPU rendering time. Blender 3.5.1 runtime validation remains required.
+
 **Important:** switching to Solid shading is an intentional *interactive visual-mode change*, not proof that Eevee Rendered viewport has itself become faster. The Geometry Nodes preview-only LOD and density path also works while navigating rendered preview, but its actual impact needs a GUI benchmark. The `Is Viewport` node only reports evaluation context; it is not GPU frustum-culling hardware.
 
 ### Diagnostic and benchmark distinction
