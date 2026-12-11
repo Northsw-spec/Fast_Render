@@ -1,6 +1,6 @@
-# Fast_Render – Forest Turbo 2.2 (animation in EEVEE)
+# Fast_Render – Forest Turbo 2.3 (animation in EEVEE)
 
-**Target:** Bforartists **3.5.1**, Blender **3.5.1 Python API**, **EEVEE (BLENDER_EEVEE)**. The source is in `forest_turbo_bfa351.py`. Swedish project governance: [MASTERPROMPT.md](MASTERPROMPT.md) and [STYRDOKUMENT.md](STYRDOKUMENT.md).
+**Target:** Bforartists **3.5.1**, Blender **3.5.1 Python API**, **EEVEE (BLENDER_EEVEE)**. The source is in `forest_turbo_bfa351.py`. Swedish project governance: [MASTERPROMPT.md](MASTERPROMPT.md) and [STYRDOKUMENT.md](STYRDOKUMENT.md). Technical research and primary-source links: [TECHNICAL_RESEARCH.md](TECHNICAL_RESEARCH.md).
 
 **ONLY ACTIVE PR:** [#1 – animation-safe EEVEE](https://github.com/Northsw-spec/Fast_Render/pull/1). Development remains in that PR; no merge without explicit user approval.
 
@@ -17,8 +17,10 @@
 2. Choose **Trees = 3000**. Set **Animation-safe Mode ON**.
 3. Assign the active scene camera. Set `scene.frame_start` / `scene.frame_end` before generating. Start with **Sample Every Nth Frame = 1**.
 4. Set **Distant LOD ON** if your trees have significant polygon counts. Set distance and ratio, for example distance 100 m and ratio 0.15; test visual fidelity.
-5. Keep **Temporal Culling (16 Segments) ON** and press **Optimize Entire Animation**. This computes a conservative camera-path visibility plan and applies the full-resolution Animation Fast EEVEE profile.
-6. Render a short preview (3–10 frames) first. Then use **Render → Render Animation**. Regenerate after camera-path, camera, sample interval or frame range changes.
+5. Keep **Temporal Culling (16 Segments) ON**. Press **Optimize Entire Animation** to compute the camera-path/LOD plan. By default this does **not** change EEVEE settings; enable **Apply Animation Fast EEVEE** if you explicitly accept a faster lighting/sampling preset.
+6. When EEVEE shadow-casting lights are enabled, camera pruning is **skipped** by default so out-of-frame tree shadows are not lost. To use camera pruning, first apply **Animation Fast EEVEE** (which disables light shadows) then optimize again; or choose **Allow Shadow-loss Culling** and accept the shadow risk.
+7. For leaf cards that use expensive `BLEND` materials, optionally click **Foliage: Alpha Blend -> Clip**. This changes their visible silhouettes and also affects other users of those shared materials until you click **Restore Foliage Materials**.
+8. Render a short preview (3–10 frames) first. Then use **Render → Render Animation**. Regenerate after camera-path, camera, sample interval or frame range changes.
 
 **Optimize Current Camera Shot is deliberately blocked in animation mode** because still-image-only pruning can remove trees from later frames.
 
@@ -39,12 +41,12 @@ For very wide or orbiting camera paths the 16-segment mask can lose its benefit:
 
 | Profile | Output resolution | Samples | Shadows / SSAO / SSR | Intended use |
 |---|---:|---:|---|---|
-| Animation Fast | 100% | 24 | Off | Faster full-size animation, reduced lighting detail |
+| Animation Fast | 100% | 24 | Off | Opt-in full-size animation, persistent render data enabled; higher memory use |
 | Turbo | 70% | 16 | Off | Fast preview |
 | SUPER TURBO | 50% | 8 | Off | Extremely fast but noticeably lower quality |
 | Balanced | 100% | 32 | Shadows and AO on, SSR off | Quality comparison |
 
-The add-on only sets settings available in the 3.5 EEVEE API. **Restore EEVEE Settings** restores the pre-profile settings, while **Regenerate All Trees** reverses geometry pruning. Profiles may significantly change lighting, silhouettes and temporal aliasing: compare frames, not just wall-clock time.
+The Animation Fast profile also enables `RenderSettings.use_persistent_data` and disables `use_high_quality_normals`. The user must monitor memory. Geometry-only optimization does not apply the lighting profile automatically. The add-on only sets settings available in the 3.5 EEVEE API. **Restore EEVEE Settings** restores the pre-profile settings, while **Regenerate All Trees** reverses geometry pruning. Profiles may significantly change lighting, silhouettes and temporal aliasing: compare frames, not just wall-clock time.
 
 ## Test status
 
@@ -79,12 +81,16 @@ A meaningful **algorithmic** speedup test uses identical EEVEE samples, resoluti
 - Animated/source mesh deformation (e.g. wind modifiers) is not propagated to automatically decimated proxies; source `Collection Info` can still be animated, but check visually.
 - Frustum planning samples actual integer camera frames; subframe motion blur is not covered. The animation profile disables motion blur. Camera switches and panorama projection are not supported by the culling path.
 - Re-run Optimize Entire Animation when changing camera movement, lens, render range, tree positions or source scale.
+- With EEVEE motion blur ON, integer-frame-only camera pruning is automatically skipped. To prune, switch motion blur OFF before optimizing.
+- With shadow-casting lights ON, pruning is automatically skipped unless you explicitly accept shadow loss. If you disable shadows via the Animation Fast profile, re-run Optimize Entire Animation.
+- The opt-in foliage material operation modifies **shared Material datablocks**, not only generated forest geometry. Restore from its dedicated button; renamed/deleted material names can require manual recovery.
 - For sequences outside the configured render range the temporal mask may hide trees unexpectedly. Rebuild for the desired interval.
 - Transparent leaves, alphablending, shadows and shaders can dominate GPU time even when instancing reduces memory.
 - A tree group composed of multiple objects must be joined into one mesh before using it as a source variant.
 
 ### Technical references
 
+- Technical research: [TECHNICAL_RESEARCH.md](TECHNICAL_RESEARCH.md)
 - Bforartists 3.5.1: https://www.bforartists.de/bforartists-3-version-3-5-1/
 - Blender 3.5 EEVEE API: https://docs.blender.org/api/3.5/bpy.types.SceneEEVEE.html
 - Blender 3.5 Named Attribute API: https://docs.blender.org/api/3.5/bpy.types.GeometryNodeInputNamedAttribute.html
