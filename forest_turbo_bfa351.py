@@ -81,6 +81,8 @@ def _build_nodes(settings, source_collection, proxy_collection=None, camera=None
         viewport_id.inputs['Name'].default_value = 'ft_tree_id'
         viewport_id.location = (-1020, -350)
         mod = nodes.new('ShaderNodeMath')
+        mod.name = 'FT_VIEWPORT_STRIDE'
+        mod.label = 'Forest Turbo | Live Viewport Density'
         mod.operation = 'MODULO'
         mod.location = (-840, -340)
         mod.inputs[1].default_value = max(1, settings.ft_preview_stride)
@@ -1447,6 +1449,21 @@ class FT_OT_Demo(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def _update_viewport_stride(self, context):
+    """Update just the GN math-node input; don't regenerate all tree points."""
+    obj = getattr(self, 'ft_output', None)
+    if obj is None or not obj.get(FOREST_MARKER):
+        return
+    for modifier in obj.modifiers:
+        if modifier.type != 'NODES' or not modifier.get('forest_turbo_modifier'):
+            continue
+        group = modifier.node_group
+        if group is not None:
+            node = group.nodes.get('FT_VIEWPORT_STRIDE')
+            if node is not None and node.bl_idname == 'ShaderNodeMath':
+                node.inputs[1].default_value = max(1, self.ft_preview_stride)
+
+
 class FT_PG_Properties(bpy.types.PropertyGroup):
     ft_terrain: PointerProperty(
         name='Terrain', type=bpy.types.Object,
@@ -1466,7 +1483,8 @@ class FT_PG_Properties(bpy.types.PropertyGroup):
     ft_max_slope: FloatProperty(name='Max Slope (degrees)', default=48.0, min=0.0,
                                 max=90.0, description='Maximum terrain slope in degrees')
     ft_preview_stride: IntProperty(name='Preview Every Nth', default=8, min=1, max=100,
-                                   description='Show every Nth stable-ID tree in viewport; final render uses all kept trees')
+                                   update=_update_viewport_stride,
+                                   description='LIVE: show every Nth stable-ID tree in viewport, without affecting F12')
     ft_viewport_proxy_only: BoolProperty(
         name='Viewport: Always Use Low LOD', default=True,
         description='Show low-poly instanced tree models in 3D View when LOD proxies exist, without changing F12 rendering')
@@ -1544,7 +1562,7 @@ class FT_PT_Panel(bpy.types.Panel):
         viewport_box.label(text='3D View instancing controls', icon='RESTRICT_VIEW_OFF')
         viewport_box.prop(s, 'ft_preview_stride')
         viewport_box.prop(s, 'ft_viewport_proxy_only')
-        viewport_box.label(text='Rebuild after changing instance options.')
+        viewport_box.label(text='Density slider updates live; proxy toggle needs rebuild.')
         viewport_box.prop(s, 'ft_viewport_samples')
         viewport_box.prop(s, 'ft_viewport_hide_overlays')
         viewport_box.operator('forest_turbo.viewport_turbo', icon='SHADING_SOLID')
