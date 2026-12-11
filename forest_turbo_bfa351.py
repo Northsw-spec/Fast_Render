@@ -599,7 +599,21 @@ def _apply_values(target, changes):
 
 
 def _profile(scene, mode):
-    if mode == "super":
+    if mode == "animation":
+        # Keep full pixel resolution to avoid spatial flicker from upscaling.
+        # Shadow disabling is a deliberate quality trade-off.
+        eve = dict(
+            taa_render_samples=24, taa_samples=8, use_gtao=False,
+            use_ssr=False, use_ssr_refraction=False, use_bloom=False,
+            use_motion_blur=False, use_shadows=False,
+            use_soft_shadows=False, use_volumetric_lights=False,
+            use_volumetric_shadows=False, volumetric_samples=16,
+            shadow_cube_size='256', shadow_cascade_size='512',
+            use_overscan=False, use_shadow_high_bitdepth=False,
+        )
+        render = dict(resolution_percentage=100,
+                      use_simplify=True, simplify_subdivision_render=0)
+    elif mode == "super":
         eve = dict(
             taa_render_samples=8, taa_samples=4, use_gtao=False,
             use_ssr=False, use_ssr_refraction=False, use_bloom=False,
@@ -758,6 +772,9 @@ class FT_OT_OptimizeShot(bpy.types.Operator):
 
     def execute(self, context):
         s = context.scene.forest_turbo
+        if s.ft_animation_enabled:
+            self.report({'ERROR'}, 'Use Optimize Animation, not static shot, while animation mode is on')
+            return {'CANCELLED'}
         if context.scene.camera is None:
             self.report({'ERROR'}, 'A camera is required')
             return {'CANCELLED'}
@@ -771,6 +788,35 @@ class FT_OT_OptimizeShot(bpy.types.Operator):
             return {'CANCELLED'}
         _profile(context.scene, 'super')
         self.report({'INFO'}, 'Current camera optimized; regenerate if camera moves')
+        return {'FINISHED'}
+
+
+class FT_OT_OptimizeAnimation(bpy.types.Operator):
+    bl_idname = 'forest_turbo.optimize_animation'
+    bl_label = 'Optimize Entire Animation'
+    bl_description = 'Conservative camera-path union; time-stable LOD; fast EEVEE 3.5 render preset'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        scene = context.scene
+        settings = scene.forest_turbo
+        if scene.camera is None:
+            self.report({'ERROR'}, 'Assign a camera before optimizing animation')
+            return {'CANCELLED'}
+        previous = (settings.ft_animation_enabled, settings.ft_camera_cull)
+        settings.ft_animation_enabled = True
+        settings.ft_camera_cull = True
+        try:
+            result = bpy.ops.forest_turbo.generate()
+            if 'FINISHED' not in result:
+                settings.ft_animation_enabled, settings.ft_camera_cull = previous
+                return {'CANCELLED'}
+            _profile(scene, 'animation')
+        except Exception as exc:
+            settings.ft_animation_enabled, settings.ft_camera_cull = previous
+            self.report({'ERROR'}, 'Animation optimization failed: %s' % exc)
+            return {'CANCELLED'}
+        self.report({'INFO'}, 'Whole animation optimized with fixed LOD; rerun after editing camera path')
         return {'FINISHED'}
 
 
@@ -791,6 +837,18 @@ class FT_OT_RestoreAllTrees(bpy.types.Operator):
             s.ft_camera_cull, s.ft_min_pixels_enabled, s.ft_render_distance_enabled = old
             return {'CANCELLED'}
         self.report({'INFO'}, 'Full forest regenerated; EEVEE profile unchanged')
+        return {'FINISHED'}
+
+
+class FT_OT_ProfileAnimation(bpy.types.Operator):
+    bl_idname = 'forest_turbo.profile_animation'
+    bl_label = 'Animation Fast EEVEE'
+    bl_description = 'Full resolution, 24 samples; shadows/AO/reflections disabled; restore supported'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        _profile(context.scene, 'animation')
+        self.report({'INFO'}, 'Animation profile applied; original EEVEE settings saved')
         return {'FINISHED'}
 
 
@@ -1068,11 +1126,13 @@ class FT_PT_Panel(bpy.types.Panel):
             box.operator('forest_turbo.optimize_animation', icon='CAMERA_DATA')
         else:
             box.operator('forest_turbo.optimize_shot', icon='CAMERA_DATA')
+        box.operator('forest_turbo.profile_animation', icon='RENDER_ANIMATION')
         box.operator('forest_turbo.profile_super', icon='PLAY')
         row = box.row(align=True)
         row.operator('forest_turbo.profile_fast', icon='PLAY')
         row.operator('forest_turbo.profile_balanced', icon='SHADING_RENDERED')
         box.operator('forest_turbo.profile_restore', icon='LOOP_BACK')
+        box.label(text='Animation: 100% size, 24 samples, shadows off.')
         box.label(text='SUPER: 50% size, 8 samples, no shadows.')
         box.label(text='Re-optimize after camera path / frame range changes.')
         if s.ft_animation_enabled:
@@ -1085,7 +1145,8 @@ class FT_PT_Panel(bpy.types.Panel):
 
 CLASSES = (
     FT_PG_Properties, FT_OT_Generate, FT_OT_ProfileSuper, FT_OT_OptimizeShot,
-    FT_OT_RestoreAllTrees, FT_OT_ProfileFast,
+    FT_OT_OptimizeAnimation, FT_OT_RestoreAllTrees, FT_OT_ProfileAnimation,
+    FT_OT_ProfileFast,
     FT_OT_ProfileBalanced, FT_OT_ProfileRestore, FT_OT_Demo,
     FT_PT_Panel,
 )
