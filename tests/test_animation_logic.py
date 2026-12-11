@@ -14,7 +14,7 @@ selected = [FUNCS[name] for name in (
     '_apply_foliage_alpha_clip', '_restore_foliage_materials',
     '_animation_culling_policy', '_viewport_snapshot', '_viewport_apply',
     '_viewport_key', '_viewport_enable', '_viewport_restore',
-    '_apply_values', '_update_viewport_stride')]
+    '_apply_values', '_update_viewport_stride', '_segment_usage')]
 ns = {}
 exec(compile(ast.Module(body=selected, type_ignores=[]), str(SOURCE), 'exec'), ns)
 
@@ -268,6 +268,18 @@ class AnimationTests(unittest.TestCase):
         owner.ft_preview_stride = 1
         ns['_update_viewport_stride'](owner, None)
         self.assertEqual(input_socket.default_value, 1)
+
+    def test_segment_usage_is_exact_and_handles_empty_masks(self):
+        self.assertEqual(ns['_segment_usage']([], segments=3), [0, 0, 0])
+        self.assertEqual(ns['_segment_usage']([1, 3, 5], segments=3),
+                         [3, 1, 1])
+
+    def test_workload_report_and_interactive_smoke_are_present(self):
+        source = SOURCE.read_text(encoding='utf-8')
+        self.assertIn("forest_turbo.diagnostics", source)
+        self.assertIn("_scene_diagnostic_text(", source)
+        self.assertTrue((SOURCE.parent / 'scripts' / 'benchmark_viewport.py').exists())
+        self.assertTrue((SOURCE.parent / 'scripts' / 'smoke_viewport_bfa351.py').exists())
 
     def test_viewport_profile_is_reversible_and_does_not_change_f12(self):
         class SceneDict(dict):
