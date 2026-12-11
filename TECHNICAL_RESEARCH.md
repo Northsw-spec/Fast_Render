@@ -14,6 +14,25 @@ Date: 2026-12-11. Scope: **Bforartists 3.5.1**, not EEVEE Next/Blender 4.x+. The
 | EEVEE shadow maps depend on scene casters, potentially outside the main camera image | [3.3 EEVEE shadows manual](https://docs.blender.org/manual/en/3.3/render/eevee/render_settings/shadows.html) | Camera pruning automatically skipped when any active shadow-casting light exists unless opt-in override enabled | Allow Shadow-loss Culling can remove contributions to in-frame shadows |
 | 3.5 EEVEE improvements are not equal to EEVEE Next features | [Blender 3.5 EEVEE release notes](https://archive.blender.org/wiki/2024/wiki/Reference/Release_Notes/3.5/EEVEE.html) | Uses 3.5-specific attributes and node APIs | No claim about performance of newer versions |
 
+## Verified Blender 3.5.1 viewport features (research addendum)
+
+| Source | Relevant capability | Use in Forest Turbo 2.4 |
+|---|---|---|
+| [GeometryNodeIsViewport API 3.5](https://docs.blender.org/api/3.5/bpy.types.GeometryNodeIsViewport.html) and [3.5 manual](https://docs.blender.org/manual/en/3.5/modeling/geometry_nodes/input/scene/is_viewport.html) | `Is Viewport` reports whether Geometry Nodes is evaluated for 3D View, rather than F12 render | Viewport-only low-poly geometry path, stable-ID instance thinning |
+| [GeometryNodeInputID API 3.5](https://docs.blender.org/api/3.5/bpy.types.GeometryNodeInputID.html) and [Set ID manual 3.5](https://docs.blender.org/manual/id/3.5/modeling/geometry_nodes/geometry/write/set_id.html) | Stable IDs control randomized Geometry Nodes operations even if point indices change | Forest Turbo explicitly records permanent `ft_tree_id` and uses it for variance and preview selection |
+| [View3DShading API 3.5](https://docs.blender.org/api/3.5/bpy.types.View3DShading.html) | `type=SOLID`, `light=STUDIO`, `show_shadows`, `show_cavity`, `show_specular_highlight` | Explicit reversible `Viewport Turbo` shading profile |
+| [SpaceView3D API 3.5](https://docs.blender.org/api/3.5/bpy.types.SpaceView3D.html) and [View3DOverlay API](https://docs.blender.org/api/3.5/bpy.types.View3DOverlay.html) | Shading and overlays are per-3D View settings | Per-area snapshot restoration, optional overlays OFF |
+| [SceneEEVEE API 3.5](https://docs.blender.org/api/3.5/bpy.types.SceneEEVEE.html) | `taa_samples` is viewport sampling, `taa_render_samples` is final-render sampling | Only viewport samples are lowered by Viewport Turbo |
+| [Blender 3.5 Geometry Nodes instances manual](https://docs.blender.org/manual/en/3.5/modeling/geometry_nodes/instances.html) | Instanced geometry can share source instead of duplicating all polygons | No `Realize Instances`, low-poly source variants remain shared |
+| [Blender 3.5 Simplify manual](https://docs.blender.org/manual/id/3.5/render/cycles/render_settings/simplify.html) | Simplify can reduce subdivision and other scene-wide rendering complexity | **Not activated** automatically by a viewport-only profile because it may change F12 quality |
+
+**Important:** switching to Solid shading is an intentional *interactive visual-mode change*, not proof that Eevee Rendered viewport has itself become faster. The Geometry Nodes preview-only LOD and density path also works while navigating rendered preview, but its actual impact needs a GUI benchmark. The `Is Viewport` node only reports evaluation context; it is not GPU frustum-culling hardware.
+
+### Diagnostic and benchmark distinction
+- `Analyze Forest Workload` computes source-mesh face averages, surviving point counts, far-tier counts, per-segment mask counts and alpha BLEND material counts. These are inspectable estimates, **not render timings**.
+- `scripts/benchmark_viewport.py` times `scene.frame_set` and `bpy.ops.wm.redraw_timer` inside interactive Bforartists; the numbers may include Python, dependency graph, editor drawing and synchronization overhead. They are **not exact hardware FPS or isolated GPU time**.
+- `scripts/benchmark_animation.py` measures wall-time for actual F12-style frame rendering; compare with same lighting, camera and sample count.
+
 ## Implementation choices
 
 1. **Quality-preserving by default.** `Optimize Entire Animation` rebuilds geometry and plans camera/LOD; it does not lower samples or resolution unless the explicit `Apply Animation Fast EEVEE` option is enabled. Users can also click Animation Fast EEVEE separately.
