@@ -41,6 +41,7 @@ The best interactive profile depends on the work: Solid-shading is fast for plac
 - `scripts/smoke_viewport_bfa351.py`: **interactive GUI-only** functional smoke for 3,000 trees, live density and reversible shading.
 - `scripts/benchmark_viewport.py`: **interactive GUI-only** timed redraw requests and dependency updates. This is a wall-clock approximation, **not an authoritative GPU FPS counter**. Run the same view at the same resolution before and after each change.
 - `scripts/benchmark_animation.py`: actual final-render elapsed times per frame. Run with the **same samples/resolution/shadows** to isolate geometry optimizations.
+- In **quality-neutral A/B tests** enable **Persistent Cache Only** separately, holding F12 samples and materials constant. Disable it if increased memory usage causes swapping.
 
 ## Animation optimization pipeline
 
@@ -64,7 +65,7 @@ For very wide or orbiting camera paths the 16-segment mask can lose its benefit:
 | SUPER TURBO | 50% | 8 | Off | Extremely fast but noticeably lower quality |
 | Balanced | 100% | 32 | Shadows and AO on, SSR off | Quality comparison |
 
-The Animation Fast profile also enables `RenderSettings.use_persistent_data` and disables `use_high_quality_normals`. The user must monitor memory. Geometry-only optimization does not apply the lighting profile automatically. The add-on only sets settings available in the 3.5 EEVEE API. **Restore EEVEE Settings** restores the pre-profile settings, while **Regenerate All Trees** reverses geometry pruning. Profiles may significantly change lighting, silhouettes and temporal aliasing: compare frames, not just wall-clock time.
+For a final-render optimization with **no intentional image-quality change**, click **Enable Persistent Cache Only**. This changes only `RenderSettings.use_persistent_data` and is reversed by **Restore EEVEE Settings**. It can consume more RAM/VRAM. The Animation Fast profile also enables `RenderSettings.use_persistent_data` and disables `use_high_quality_normals`. The user must monitor memory. Geometry-only optimization does not apply the lighting profile automatically. The add-on only sets settings available in the 3.5 EEVEE API. **Restore EEVEE Settings** restores the pre-profile settings, while **Regenerate All Trees** reverses geometry pruning. Profiles may significantly change lighting, silhouettes and temporal aliasing: compare frames, not just wall-clock time.
 
 ## Test status
 
