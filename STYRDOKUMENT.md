@@ -59,6 +59,16 @@ Open-source-tillägget Forest Turbo ska göra skogsscener med tusentals instanse
 - I **EEVEE 3.5** går det inte att anta att `SceneEEVEE.use_shadows` finns. Skuggprofil styr `Light.use_shadow` och `use_contact_shadow` per använd ljusdatablock, med backup och återställning per datablocknamn. Notera att delade Light-datablock kan påverka flera scener tills profilen återställts.
 - LOD-proxies måste återge varianternas materialindex och lämna source modifier-data orörd. Warn om wind/deformations-modifierare på källträd eftersom råmesh-LOD saknar sådana.
 
+### 4.5 Faktiskt snabbare slutrendering av animation (forskningsbaserat)
+- Blender 3.5 `RenderSettings.use_persistent_data` får erbjudas i en **uttryckligen vald animationsprofil**; det kan återanvända renderdata mellan bildrutor men ökar RAM/VRAM-användning. Profilen måste spara/återställa värdet. `use_high_quality_normals` får endast ändras i vald profil.
+- Bladmaterial med `Material.blend_method == 'BLEND'` får konverteras till `CLIP` med användarens uttryckliga opt-in och inställbar `alpha_threshold`. Ändra aldrig `OPAQUE` eller `HASHED` automatiskt. Backa upp före varje ändring och erbjud återställning.
+- Source-material är delade datablock. UI och dokumentation måste varna att konverteringen påverkar alla användare av samma material i hela Blend-projektet tills återställning.
+- `Optimize Entire Animation` får **inte** automatiskt sänka resolution, samples eller ljuskvalitet. En separat inställning med standardvärde OFF krävs.
+- Med skuggkastande ljuskällor aktiva ska frustumbaserad bortsortering vara avstängd som standard: träd utanför kameran kan fortfarande ge viktiga skuggor i bild. Tillåt en separat risk-override när användaren accepterar effekten.
+- Med motion blur aktiv ska integer-frame-culling vara avstängd, eftersom kameran/objekt kan exponeras i subframe-tidpunkter som inte föranalyserats.
+- Dokumentera forskningslänkar och säkra slutsatser i [TECHNICAL_RESEARCH.md](TECHNICAL_RESEARCH.md). Blanda inte ihop dokumenterad Blender-funktion med verifierad speedup på användarens GPU.
+- Fria render-profiler och materialoperationer måste vara **reversibla över sparade .blend-filer** när namngivna datablock finns kvar.
+
 ## 5. Säkerhet och integritet
 - Modifiers, scene camera, frame, original mesh, material och användarsamlingar får inte oavsiktligt skrivas över.
 - Allt genererat ska kunna byggas om utan orphan datablocks; genererade samlingar och proxyobjekt ska identifieras.
