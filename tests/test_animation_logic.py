@@ -60,12 +60,14 @@ class AnimationTests(unittest.TestCase):
             idx = scene.frame_current - 1
             return [points[idx]], {}
         ns['_camera_cull'] = camera_cull
-        points, ids, flags, counts, frames = ns['_animation_plan'](
+        points, ids, flags, counts, frames, masks, span = ns['_animation_plan'](
             self.scene, self.points, None, self.settings, True)
         self.assertEqual([p.x for p in points], [10, 100, 300])
         self.assertEqual(ids, [0, 1, 2])
         self.assertEqual(flags, [False, True, True])
         self.assertEqual(frames, 3)
+        self.assertIsNone(masks)
+        self.assertEqual(span, 0)
         self.assertEqual(counts['outside'], 0)
         self.assertEqual(self.scene.frame_current, 42)
         self.assertEqual(self.scene.frame_subframe, 0.25)
@@ -73,7 +75,7 @@ class AnimationTests(unittest.TestCase):
     def test_pruning_is_union_not_intersection(self):
         ns['_camera_cull'] = lambda sc, pts, *_: (
             [pts[0]] if sc.frame_current == 1 else [], {})
-        _, ids, flags, counts, _ = ns['_animation_plan'](
+        _, ids, flags, counts, _, _, _ = ns['_animation_plan'](
             self.scene, self.points, None, self.settings, True)
         self.assertEqual(ids, [0])
         self.assertEqual(counts['outside'], 2)
@@ -89,10 +91,35 @@ class AnimationTests(unittest.TestCase):
 
     def test_guard_does_not_prune_when_disabled(self):
         ns['_camera_cull'] = lambda *_: self.fail('unexpected camera cull')
-        _, ids, flags, _, _ = ns['_animation_plan'](
+        _, ids, flags, _, _, _, _ = ns['_animation_plan'](
             self.scene, self.points, None, self.settings, False)
         self.assertEqual(ids, [0, 1, 2])
         self.assertEqual(flags, [False, True, True])
+
+    def test_temporal_segment_masks_track_each_frame(self):
+        def camera_cull(scene, points, *_):
+            return [points[scene.frame_current - 1]], {}
+        ns['_camera_cull'] = camera_cull
+        _, ids, _, _, _, masks, span = ns['_animation_plan'](
+            self.scene, self.points, None, self.settings, True, segmented=True)
+        self.assertEqual(ids, [0, 1, 2])
+        self.assertEqual(masks, [1, 2, 4])
+        self.assertEqual(span, 1)
+
+    def test_temporal_mask_fits_exactly_sixteen_bits(self):
+        self.scene.frame_end = 250
+        ns['_camera_cull'] = lambda sc, pts, *_: ([pts[0]], {})
+        _, ids, _, _, _, masks, span = ns['_animation_plan'](
+            self.scene, self.points, None, self.settings, True, segmented=True)
+        self.assertEqual(ids, [0])
+        self.assertEqual(span, 16)
+        self.assertEqual(masks, [65535])  # 16 segment bits set
+
+    def test_temporal_step_must_be_one(self):
+        self.settings.ft_animation_step = 2
+        with self.assertRaisesRegex(ValueError, 'frame step 1'):
+            ns['_animation_plan'](
+                self.scene, self.points, None, self.settings, True, segmented=True)
 
     def test_anti_hang_limit(self):
         self.scene.frame_end = 200000
@@ -104,6 +131,8 @@ class AnimationTests(unittest.TestCase):
         source = SOURCE.read_text(encoding='utf-8')
         self.assertIn("tree_id.outputs['Attribute'], node.inputs['ID']", source)
         self.assertIn("'ft_lod_far'", source)
+        self.assertIn("'ft_chunk_mask'", source)
+        self.assertIn("GeometryNodeInputSceneTime", source)
         self.assertIn("'forest_turbo.optimize_animation'", source)
         self.assertIn('fixed_lod=fixed_lod_flags is not None', source)
         self.assertIn('Use Optimize Animation, not static shot', source)
