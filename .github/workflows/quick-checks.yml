@@ -1,0 +1,30 @@
+name: Quick Python checks
+
+on:
+  pull_request:
+    paths:
+      - '**.py'
+      - '.github/workflows/quick-checks.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  syntax-and-unit-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Compile all Python files
+        run: |
+          python -m compileall -q .
+      - name: Animation planning unit tests (no bpy dependency)
+        run: |
+          python -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Explicit runtime-test disclaimer
+        run: |
+          echo "This CI does NOT execute Bforartists 3.5.1 or a GPU EEVEE render."
