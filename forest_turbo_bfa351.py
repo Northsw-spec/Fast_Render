@@ -2,7 +2,7 @@
 bl_info = {
     "name": "Forest Turbo - Bforartists 3.5.1",
     "author": "OpenAI",
-    "version": (2, 3, 0),
+    "version": (2, 4, 0),
     "blender": (3, 5, 0),
     "location": "3D View > Sidebar (N) > Forest Turbo",
     "description": "Animation-stable instanced forests, conservative camera-path culling and EEVEE 3.5 presets",
@@ -73,13 +73,17 @@ def _build_nodes(settings, source_collection, proxy_collection=None, camera=None
         out.location = (1120, 340)
 
         # GeometryNodeIsViewport ensures viewport thinning never affects F12.
-        index = nodes.new('GeometryNodeInputIndex')
-        index.location = (-1020, -350)
+        # Viewport sampling uses planting IDs, not compressed point indices:
+        # spatial density is stable even if temporal pruning removes points.
+        viewport_id = nodes.new('GeometryNodeInputNamedAttribute')
+        viewport_id.data_type = 'INT'
+        viewport_id.inputs['Name'].default_value = 'ft_tree_id'
+        viewport_id.location = (-1020, -350)
         mod = nodes.new('ShaderNodeMath')
         mod.operation = 'MODULO'
         mod.location = (-840, -340)
         mod.inputs[1].default_value = max(1, settings.ft_preview_stride)
-        links.new(index.outputs['Index'], mod.inputs[0])
+        links.new(viewport_id.outputs['Attribute'], mod.inputs[0])
         nonzero = nodes.new('ShaderNodeMath')
         nonzero.operation = 'GREATER_THAN'
         nonzero.location = (-650, -340)
@@ -250,6 +254,25 @@ def _build_nodes(settings, source_collection, proxy_collection=None, camera=None
                 near_selection = near_test.outputs[0]
                 far_selection = invert.outputs[0]
 
+            if settings.ft_viewport_proxy_only:
+                # The renderer uses untouched scene-wide LOD. Interactive
+                # viewport evaluates cheap proxies for every retained tree.
+                not_viewport = nodes.new('FunctionNodeBooleanMath')
+                not_viewport.operation = 'NOT'
+                not_viewport.location = (315, -1430)
+                links.new(is_viewport.outputs['Is Viewport'], not_viewport.inputs[0])
+                near_gate = nodes.new('FunctionNodeBooleanMath')
+                near_gate.operation = 'AND'
+                near_gate.location = (505, -1430)
+                links.new(near_selection, near_gate.inputs[0])
+                links.new(not_viewport.outputs[0], near_gate.inputs[1])
+                far_gate = nodes.new('FunctionNodeBooleanMath')
+                far_gate.operation = 'OR'
+                far_gate.location = (505, -1630)
+                links.new(far_selection, far_gate.inputs[0])
+                links.new(is_viewport.outputs['Is Viewport'], far_gate.inputs[1])
+                near_selection = near_gate.outputs[0]
+                far_selection = far_gate.outputs[0]
             near_inst = add_instances(source, (610, 380), near_selection)
             proxy = collection_info(proxy_collection, (100, -90))
             far_inst = add_instances(proxy, (610, 90), far_selection)
@@ -1304,7 +1327,10 @@ class FT_PG_Properties(bpy.types.PropertyGroup):
     ft_max_slope: FloatProperty(name='Max Slope (degrees)', default=48.0, min=0.0,
                                 max=90.0, description='Maximum terrain slope in degrees')
     ft_preview_stride: IntProperty(name='Preview Every Nth', default=8, min=1, max=100,
-                                   description='Show only every Nth tree in viewport; final render uses all')
+                                   description='Show every Nth stable-ID tree in viewport; final render uses all kept trees')
+    ft_viewport_proxy_only: BoolProperty(
+        name='Viewport: Always Use Low LOD', default=True,
+        description='Show low-poly instanced tree models in 3D View when LOD proxies exist, without changing F12 rendering')
     ft_alpha_clip_threshold: FloatProperty(
         name='Foliage Clip Threshold', default=0.5,
         min=0.0, max=1.0, subtype='FACTOR',
@@ -1369,7 +1395,11 @@ class FT_PT_Panel(bpy.types.Panel):
         row = layout.row(align=True)
         row.prop(s, 'ft_spacing')
         row.prop(s, 'ft_max_slope')
-        layout.prop(s, 'ft_preview_stride')
+        viewport_box = layout.box()
+        viewport_box.label(text='3D View instancing controls', icon='RESTRICT_VIEW_OFF')
+        viewport_box.prop(s, 'ft_preview_stride')
+        viewport_box.prop(s, 'ft_viewport_proxy_only')
+        viewport_box.label(text='Rebuild after changing instance options.')
         layout.prop(s, 'ft_animation_enabled')
         if s.ft_animation_enabled:
             row = layout.row(align=True)
