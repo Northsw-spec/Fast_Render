@@ -11,7 +11,8 @@ FUNCS = {node.name: node for node in TREE.body if isinstance(node, ast.FunctionD
 selected = [FUNCS[name] for name in (
     '_animation_frames', '_animation_plan',
     '_snapshot', '_apply_light_shadows', '_forest_source_materials',
-    '_apply_foliage_alpha_clip', '_restore_foliage_materials')]
+    '_apply_foliage_alpha_clip', '_restore_foliage_materials',
+    '_animation_culling_policy')]
 ns = {}
 exec(compile(ast.Module(body=selected, type_ignores=[]), str(SOURCE), 'exec'), ns)
 
@@ -197,6 +198,30 @@ class AnimationTests(unittest.TestCase):
         restored, missing = ns['_restore_foliage_materials'](
             scene, {'FoliageBLEND': material})
         self.assertEqual((restored, missing), (1, []))
+
+    def test_shadow_and_motion_blur_safety_policy(self):
+        light_data = SimpleNamespace(use_shadow=True)
+        light = SimpleNamespace(
+            type='LIGHT', data=light_data, hide_render=False)
+        scene = SimpleNamespace(
+            objects=[light],
+            render=SimpleNamespace(use_motion_blur=False),
+            eevee=SimpleNamespace(use_motion_blur=False))
+        self.assertFalse(ns['_animation_culling_policy'](scene)[0])
+        self.assertIn('shadows', ns['_animation_culling_policy'](scene)[1])
+        self.assertEqual(ns['_animation_culling_policy'](
+            scene, allow_shadow_culling=True), (True, None))
+        light_data.use_shadow = False
+        self.assertEqual(ns['_animation_culling_policy'](scene), (True, None))
+        scene.eevee.use_motion_blur = True
+        self.assertFalse(ns['_animation_culling_policy'](
+            scene, allow_shadow_culling=True)[0])
+        scene.eevee.use_motion_blur = False
+        scene.render.use_motion_blur = True
+        self.assertFalse(ns['_animation_culling_policy'](
+            scene, allow_shadow_culling=True)[0])
+        scene.render.use_motion_blur = False
+        self.assertEqual(ns['_animation_culling_policy'](scene), (True, None))
 
     def test_animation_profile_has_persistent_data(self):
         source = SOURCE.read_text(encoding='utf-8')
