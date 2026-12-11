@@ -1,0 +1,973 @@
+# SPDX-License-Identifier: MIT
+bl_info = {
+    "name": "Forest Turbo - Bforartists 3.5.1",
+    "author": "OpenAI",
+    "version": (2, 0, 0),
+    "blender": (3, 5, 0),
+    "location": "3D View > Sidebar (N) > Forest Turbo",
+    "description": "Fast forests with instancing, automatic distant LOD and EEVEE 3.5 presets",
+    "category": "Object",
+}
+
+import bisect
+import json
+import math
+import random
+import time
+
+import bpy
+from bpy.props import (
+    BoolProperty, FloatProperty, IntProperty, PointerProperty,
+)
+from mathutils import Vector
+
+# Scene custom property (not a global application preference): stored in .blend.
+BACKUP_KEY = "_forest_turbo_eevee_backup_v1"
+FOREST_MARKER = "forest_turbo_generated_v1"
+NODE_MARKER = "forest_turbo_node_group_v1"
+PROXY_MARKER = "forest_turbo_lod_collection_v2"
+PROXY_OBJECT_MARKER = "forest_turbo_lod_object_v2"
+
+
+def _eligible_mesh(obj):
+    return obj is not None and obj.type == 'MESH'
+
+
+def _find_socket(sockets, name):
+    """Some Random Value sockets share the same name but have different types."""
+    options = [s for s in sockets if s.name == name]
+    for s in options:
+        if s.enabled and not s.hide:
+            return s
+    for s in options:
+        if s.enabled:
+            return s
+    if options:
+        return options[0]
+    raise KeyError("Socket '%s' was not found" % name)
+
+
+def _new_random(nodes, data_type, seed, minimum, maximum, loc):
+    node = nodes.new('FunctionNodeRandomValue')
+    node.data_type = data_type
+    node.location = loc
+    _find_socket(node.inputs, 'Min').default_value = minimum
+    _find_socket(node.inputs, 'Max').default_value = maximum
+    _find_socket(node.inputs, 'Seed').default_value = seed
+    return node
+
+
+def _build_nodes(settings, source_collection, proxy_collection=None, camera=None):
+    """One shared point cloud; no Realize Instances; two LOD tiers when enabled."""
+    group = bpy.data.node_groups.new('Forest Turbo | Adaptive Instanced Trees', 'GeometryNodeTree')
+    group[NODE_MARKER] = True
+    try:
+        group.inputs.new('NodeSocketGeometry', 'Geometry')
+        group.outputs.new('NodeSocketGeometry', 'Geometry')
+        nodes, links = group.nodes, group.links
+        inp = nodes.new('NodeGroupInput')
+        inp.location = (-1050, 340)
+        out = nodes.new('NodeGroupOutput')
+        out.location = (1120, 340)
+
+        # GeometryNodeIsViewport ensures viewport thinning never affects F12.
+        index = nodes.new('GeometryNodeInputIndex')
+        index.location = (-1020, -350)
+        mod = nodes.new('ShaderNodeMath')
+        mod.operation = 'MODULO'
+        mod.location = (-840, -340)
+        mod.inputs[1].default_value = max(1, settings.ft_preview_stride)
+        links.new(index.outputs['Index'], mod.inputs[0])
+        nonzero = nodes.new('ShaderNodeMath')
+        nonzero.operation = 'GREATER_THAN'
+        nonzero.location = (-650, -340)
+        nonzero.inputs[1].default_value = 0.1
+        links.new(mod.outputs[0], nonzero.inputs[0])
+        delete = nodes.new('GeometryNodeDeleteGeometry')
+        delete.domain = 'POINT'
+        delete.mode = 'ALL'
+        delete.location = (-460, -200)
+        links.new(inp.outputs['Geometry'], delete.inputs['Geometry'])
+        links.new(nonzero.outputs[0], delete.inputs['Selection'])
+        is_viewport = nodes.new('GeometryNodeIsViewport')
+        is_viewport.location = (-470, -460)
+        switch = nodes.new('GeometryNodeSwitch')
+        switch.input_type = 'GEOMETRY'
+        switch.location = (-220, 330)
+        links.new(is_viewport.outputs['Is Viewport'], switch.inputs['Switch'])
+        links.new(inp.outputs['Geometry'], switch.inputs['False'])
+        links.new(delete.outputs['Geometry'], switch.inputs['True'])
+
+        def collection_info(collection, location):
+            info = nodes.new('GeometryNodeCollectionInfo')
+            info.location = location
+            info.transform_space = 'ORIGINAL'
+            info.inputs['Collection'].default_value = collection
+            info.inputs['Separate Children'].default_value = True
+            info.inputs['Reset Children'].default_value = True
+            return info
+
+        source = collection_info(source_collection, (100, 110))
+        # Collection Info sorts children alphabetically. Proxy names carry a
+        # zero-padded ordinal matching the sorted original-source names.
+        variants = len(source_collection.objects)
+        choice = _new_random(nodes, 'INT', settings.ft_seed + 201, 0,
+                             variants - 1, (80, -330))
+        spin = _new_random(nodes, 'FLOAT', settings.ft_seed + 301, 0.0,
+                           math.tau, (80, -520))
+        rot = nodes.new('ShaderNodeCombineXYZ')
+        rot.location = (310, -470)
+        links.new(spin.outputs['Value'], rot.inputs['Z'])
+        size = _new_random(nodes, 'FLOAT', settings.ft_seed + 401,
+                           settings.ft_scale_min, settings.ft_scale_max, (80, -740))
+        uniform = nodes.new('ShaderNodeCombineXYZ')
+        uniform.location = (310, -690)
+        for coord in ('X', 'Y', 'Z'):
+            links.new(size.outputs['Value'], uniform.inputs[coord])
+
+        def add_instances(collection_node, location, selection_socket=None):
+            inst = nodes.new('GeometryNodeInstanceOnPoints')
+            inst.location = location
+            links.new(switch.outputs['Output'], inst.inputs['Points'])
+            links.new(_find_socket(collection_node.outputs, 'Instances'), inst.inputs['Instance'])
+            inst.inputs['Pick Instance'].default_value = True
+            links.new(choice.outputs['Value'], inst.inputs['Instance Index'])
+            links.new(rot.outputs['Vector'], inst.inputs['Rotation'])
+            links.new(uniform.outputs['Vector'], inst.inputs['Scale'])
+            if selection_socket is not None:
+                links.new(selection_socket, inst.inputs['Selection'])
+            return inst
+
+        if proxy_collection is not None:
+            if camera is None:
+                raise ValueError('Adaptive LOD needs an active camera')
+            caminfo = nodes.new('GeometryNodeObjectInfo')
+            caminfo.location = (-240, -950)
+            caminfo.inputs['Object'].default_value = camera
+            position = nodes.new('GeometryNodeInputPosition')
+            position.location = (-250, -760)
+            distance = nodes.new('ShaderNodeVectorMath')
+            distance.operation = 'DISTANCE'
+            distance.location = (-20, -900)
+            links.new(position.outputs['Position'], distance.inputs[0])
+            links.new(caminfo.outputs['Location'], distance.inputs[1])
+            near_test = nodes.new('ShaderNodeMath')
+            near_test.operation = 'LESS_THAN'
+            near_test.inputs[1].default_value = settings.ft_lod_distance
+            near_test.location = (200, -900)
+            links.new(distance.outputs['Value'], near_test.inputs[0])
+            invert = nodes.new('FunctionNodeBooleanMath')
+            invert.operation = 'NOT'
+            invert.location = (430, -900)
+            links.new(near_test.outputs[0], invert.inputs[0])
+
+            near_inst = add_instances(source, (610, 380), near_test.outputs[0])
+            proxy = collection_info(proxy_collection, (100, -90))
+            far_inst = add_instances(proxy, (610, 90), invert.outputs[0])
+            join = nodes.new('GeometryNodeJoinGeometry')
+            join.location = (880, 320)
+            links.new(near_inst.outputs['Instances'], join.inputs['Geometry'])
+            links.new(far_inst.outputs['Instances'], join.inputs['Geometry'])
+            links.new(join.outputs['Geometry'], out.inputs['Geometry'])
+        else:
+            inst = add_instances(source, (710, 300))
+            links.new(inst.outputs['Instances'], out.inputs['Geometry'])
+        return group
+    except Exception:
+        if group.users == 0:
+            bpy.data.node_groups.remove(group)
+        raise
+
+
+def _cleanup_proxy_collection(collection):
+    """Only delete proxy datablocks created by this addon."""
+    if collection is None or not collection.get(PROXY_MARKER):
+        return
+    for obj in list(collection.objects):
+        if obj.get(PROXY_OBJECT_MARKER):
+            data = obj.data
+            bpy.data.objects.remove(obj, do_unlink=True)
+            if data is not None and data.users == 0:
+                bpy.data.meshes.remove(data)
+    if collection.users == 0 or collection.get(PROXY_MARKER):
+        bpy.data.collections.remove(collection, do_unlink=True)
+
+
+def _build_proxy_collection(context, sources, settings):
+    """Decimate one source mesh per species once, without touching originals.
+
+    Source modifiers are intentionally not copied. The raw source mesh is
+    simplified; object deformation stacks may require a manually baked LOD.
+    """
+    collection = bpy.data.collections.new('Forest Turbo | Generated Distant LOD')
+    collection[PROXY_MARKER] = True
+    context.scene.collection.children.link(collection)
+    try:
+        for idx, source in enumerate(sorted(sources.objects, key=lambda o: o.name)):
+            mesh = None
+            if len(source.data.polygons) <= 250:
+                # Already cheap. Reuse shared original mesh, no redundant copy.
+                mesh = source.data
+            else:
+                # Temporary evaluation object is NOT added to source collection.
+                tmp = bpy.data.objects.new('FT_TEMP_DECIMATE', source.data)
+                context.scene.collection.objects.link(tmp)
+                try:
+                    decimate = tmp.modifiers.new('FT_TEMP_DECIMATE', 'DECIMATE')
+                    decimate.decimate_type = 'COLLAPSE'
+                    decimate.ratio = settings.ft_lod_ratio
+                    depsgraph = context.evaluated_depsgraph_get()
+                    evaluated = tmp.evaluated_get(depsgraph)
+                    mesh = bpy.data.meshes.new_from_object(
+                        evaluated, preserve_all_data_layers=True, depsgraph=depsgraph)
+                    if mesh is None or len(mesh.polygons) == 0:
+                        raise RuntimeError('LOD mesh empty: %s' % source.name)
+                    mesh.name = 'Forest Turbo | LOD Mesh %04d' % idx
+                    if len(mesh.materials) == 0:
+                        for mat in source.data.materials:
+                            mesh.materials.append(mat)
+                finally:
+                    bpy.data.objects.remove(tmp, do_unlink=True)
+            try:
+                proxy = bpy.data.objects.new('FT_LOD_%06d' % idx, mesh)
+                collection.objects.link(proxy)
+                proxy[PROXY_OBJECT_MARKER] = True
+                # Source prototypes must not appear as ordinary scene geometry.
+                # Reset Children in Collection Info removes this displacement.
+                proxy.location = (1000000.0 + idx * 20.0, 1000000.0, 0.0)
+                proxy.rotation_euler = source.rotation_euler.copy()
+                proxy.scale = source.scale.copy()
+            except Exception:
+                if mesh is not None and mesh.users == 0:
+                    bpy.data.meshes.remove(mesh)
+                raise
+        return collection
+    except Exception:
+        _cleanup_proxy_collection(collection)
+        raise
+
+
+def _triangles_world(terrain, depsgraph, max_slope_deg):
+    """Fetch evaluated terrain once; areas are measured in WORLD coordinates."""
+    evaluated = terrain.evaluated_get(depsgraph)
+    mesh = evaluated.to_mesh()
+    if mesh is None:
+        raise ValueError('Could not evaluate terrain mesh')
+    try:
+        mesh.calc_loop_triangles()
+        world = terrain.matrix_world
+        coords = [world @ v.co for v in mesh.vertices]
+        cutoff = math.cos(math.radians(max_slope_deg))
+        triangles = []
+        accumulated = []
+        total_area = 0.0
+        for tri in mesh.loop_triangles:
+            i0, i1, i2 = tri.vertices
+            a, b, c = coords[i0], coords[i1], coords[i2]
+            cross = (b - a).cross(c - a)
+            double_area = cross.length
+            if double_area <= 1e-10:
+                continue
+            # Down-facing normals are skipped deliberately; fix inverted normals.
+            if cross.z / double_area < cutoff:
+                continue
+            total_area += 0.5 * double_area
+            triangles.append((tuple(a), tuple(b), tuple(c)))
+            accumulated.append(total_area)
+        return triangles, accumulated, total_area
+    finally:
+        evaluated.to_mesh_clear()
+
+
+def _sample_points(settings, terrain, depsgraph):
+    triangles, cumulative, total = _triangles_world(
+        terrain, depsgraph, settings.ft_max_slope)
+    if not triangles or total <= 0.0:
+        raise ValueError('No usable upward-facing terrain triangles. Check mesh normals and slope limit.')
+
+    rng = random.Random(settings.ft_seed)
+    count = settings.ft_tree_count
+    spacing = settings.ft_spacing
+    spacing2 = spacing * spacing
+    grid = {}
+    result = []
+    # Bounded rejection prevents hangs when minimum spacing is impossible.
+    max_attempts = min(1500000, max(5000, count * 100))
+    for _ in range(max_attempts):
+        if len(result) >= count:
+            break
+        i = bisect.bisect_left(cumulative, rng.random() * total)
+        a, b, c = triangles[min(i, len(triangles) - 1)]
+        u, v = rng.random(), rng.random()
+        root_u = math.sqrt(u)
+        p = Vector((
+            (1 - root_u) * a[0] + root_u * (1 - v) * b[0] + root_u * v * c[0],
+            (1 - root_u) * a[1] + root_u * (1 - v) * b[1] + root_u * v * c[1],
+            (1 - root_u) * a[2] + root_u * (1 - v) * b[2] + root_u * v * c[2],
+        ))
+        if spacing > 0:
+            cell = (math.floor(p.x / spacing), math.floor(p.y / spacing))
+            collision = False
+            for gx in range(cell[0] - 1, cell[0] + 2):
+                for gy in range(cell[1] - 1, cell[1] + 2):
+                    for prev in grid.get((gx, gy), ()):
+                        if (p.x - prev.x) ** 2 + (p.y - prev.y) ** 2 < spacing2:
+                            collision = True
+                            break
+                    if collision:
+                        break
+                if collision:
+                    break
+            if collision:
+                continue
+            grid.setdefault(cell, []).append(p)
+        result.append(p)
+    return result
+
+
+def _max_tree_radius(sources, maximum_scale):
+    """Conservative origin-centred radius to keep full crowns at image edges."""
+    radius = 0.0
+    for obj in sources.objects:
+        factor = max(abs(x) for x in obj.scale)
+        try:
+            radius = max(radius, max(Vector(corner).length for corner in obj.bound_box) * factor)
+        except Exception:
+            radius = max(radius, max(obj.dimensions) * 1.5)
+    return max(0.5, radius * maximum_scale * 1.25)
+
+
+def _camera_cull(scene, points, sources, settings):
+    """Static final-shot pruning; sphere/frustum tests avoid trunk-only culling.
+
+    Returns new points and counts. Keep objects overlapping the near plane,
+    image edges or cast-shadow margin conservatively.
+    """
+    camera = scene.camera
+    if camera is None:
+        raise ValueError('A scene camera is needed for final-shot pruning')
+    if camera.data.type not in {'PERSP', 'ORTHO'}:
+        raise ValueError('Camera culling needs perspective or orthographic camera')
+    inv = camera.matrix_world.inverted_safe()
+    radius = _max_tree_radius(sources, settings.ft_scale_max)
+    frame = camera.data.view_frame(scene=scene)
+    xs = [p.x for p in frame]
+    ys = [p.y for p in frame]
+    near, far = camera.data.clip_start, camera.data.clip_end
+    persp = camera.data.type == 'PERSP'
+    margin = settings.ft_cull_margin
+    if persp:
+        xx = [p.x / -p.z for p in frame]
+        yy = [p.y / -p.z for p in frame]
+        left, right = min(xx), max(xx)
+        bottom, top = min(yy), max(yy)
+    else:
+        left, right = min(xs), max(xs)
+        bottom, top = min(ys), max(ys)
+    width = right - left
+    height = top - bottom
+    left -= margin * width
+    right += margin * width
+    bottom -= margin * height
+    top += margin * height
+    projected_height = scene.render.resolution_y * scene.render.resolution_percentage / 100.0
+    kept = []
+    counts = dict(outside=0, tiny=0, distant=0)
+    for p in points:
+        v = inv @ p
+        d = -v.z
+        if settings.ft_render_distance_enabled and (d - radius) > settings.ft_render_max_distance:
+            counts['distant'] += 1
+            continue
+        if settings.ft_camera_cull:
+            if (d + radius < near or d - radius > far):
+                counts['outside'] += 1
+                continue
+            if persp:
+                # Test sphere vs four frustum side planes. Each normal's
+                # magnitude compensates for the bounding sphere radius.
+                planes = ((v.x - left * d, math.sqrt(1 + left * left)),
+                          (right * d - v.x, math.sqrt(1 + right * right)),
+                          (v.y - bottom * d, math.sqrt(1 + bottom * bottom)),
+                          (top * d - v.y, math.sqrt(1 + top * top)))
+                if any(value < -radius * norm for value, norm in planes):
+                    counts['outside'] += 1
+                    continue
+            else:
+                if (v.x + radius < left or v.x - radius > right or
+                    v.y + radius < bottom or v.y - radius > top):
+                    counts['outside'] += 1
+                    continue
+        if settings.ft_min_pixels_enabled:
+            if persp:
+                # Conservative bound; a tree whose sphere intersects the
+                # camera position or near plane is never considered tiny.
+                px = (2 * radius / max(0.01, d - radius) /
+                      max(1e-6, height) * projected_height) if d > radius else float('inf')
+            else:
+                px = 2 * radius / max(1e-6, height) * projected_height
+            if px < settings.ft_min_pixel_height:
+                counts['tiny'] += 1
+                continue
+        kept.append(p)
+    return kept, counts
+
+
+def _create_or_update_forest(context, points, source_collection, settings,
+                             proxy_collection=None, counts=None):
+    scene = context.scene
+    old = settings.ft_output
+    if old and not old.get(FOREST_MARKER):
+        raise ValueError('Output slot references a non-Forest-Turbo object; clear it first')
+
+    mesh = bpy.data.meshes.new('Forest Turbo | %d point positions' % len(points))
+    group = None
+    try:
+        mesh.from_pydata([tuple(p) for p in points], [], [])
+        mesh.update()
+        group = _build_nodes(settings, source_collection, proxy_collection, scene.camera)
+    except Exception:
+        if group is not None and group.users == 0:
+            bpy.data.node_groups.remove(group)
+        bpy.data.meshes.remove(mesh)
+        raise
+
+    if old is None:
+        obj = bpy.data.objects.new('Forest Turbo | Instances', mesh)
+        scene.collection.objects.link(obj)
+        obj[FOREST_MARKER] = True
+        settings.ft_output = obj
+    else:
+        obj = old
+
+    modifier = next((m for m in obj.modifiers
+                     if m.type == 'NODES' and m.get('forest_turbo_modifier')), None)
+    if modifier is None:
+        modifier = obj.modifiers.new('Forest Turbo | Geometry Instances', 'NODES')
+        modifier['forest_turbo_modifier'] = 1
+    previous_group, previous_mesh = modifier.node_group, obj.data
+    modifier.node_group = group
+    if obj.data != mesh:
+        obj.data = mesh
+    if previous_group and previous_group.get(NODE_MARKER) and previous_group.users == 0:
+        bpy.data.node_groups.remove(previous_group)
+    if previous_mesh and previous_mesh != mesh and previous_mesh.users == 0:
+        bpy.data.meshes.remove(previous_mesh)
+
+    from mathutils import Matrix
+    obj.matrix_world = Matrix.Identity(4)
+    obj['ft_instances'] = len(points)
+    obj['ft_source_collection'] = source_collection.name
+    obj['ft_lod_enabled'] = bool(proxy_collection is not None)
+    if counts:
+        obj['ft_cull_outside'] = counts['outside']
+        obj['ft_cull_tiny'] = counts['tiny']
+        obj['ft_cull_distant'] = counts['distant']
+    return obj
+
+
+EEVEE_KEYS = (
+    'taa_render_samples', 'taa_samples', 'use_gtao', 'use_ssr',
+    'use_ssr_refraction', 'use_bloom', 'use_motion_blur', 'use_shadows',
+    'use_soft_shadows', 'use_volumetric_lights',
+    'use_volumetric_shadows', 'volumetric_samples',
+    'shadow_cube_size', 'shadow_cascade_size',
+    'use_overscan', 'use_shadow_high_bitdepth',
+)
+RENDER_KEYS = ('resolution_percentage', 'use_simplify',
+               'simplify_subdivision_render')
+
+
+def _snapshot(scene):
+    return {
+        'render_engine': scene.render.engine,
+        'eevee': {k: getattr(scene.eevee, k) for k in EEVEE_KEYS
+                  if hasattr(scene.eevee, k)},
+        'render': {k: getattr(scene.render, k) for k in RENDER_KEYS
+                   if hasattr(scene.render, k)},
+    }
+
+
+def _apply_values(target, changes):
+    for key, value in changes.items():
+        if hasattr(target, key):
+            setattr(target, key, value)
+
+
+def _profile(scene, mode):
+    if mode == "super":
+        eve = dict(
+            taa_render_samples=8, taa_samples=4, use_gtao=False,
+            use_ssr=False, use_ssr_refraction=False, use_bloom=False,
+            use_motion_blur=False, use_shadows=False,
+            use_soft_shadows=False, use_volumetric_lights=False,
+            use_volumetric_shadows=False, volumetric_samples=16,
+            shadow_cube_size="128", shadow_cascade_size="256",
+            use_overscan=False, use_shadow_high_bitdepth=False,
+        )
+        render = dict(resolution_percentage=50,
+                      use_simplify=True, simplify_subdivision_render=0)
+    elif mode == "fast":
+        eve = dict(
+            taa_render_samples=16, taa_samples=8, use_gtao=False,
+            use_ssr=False, use_ssr_refraction=False, use_bloom=False,
+            use_motion_blur=False, use_shadows=False,
+            use_soft_shadows=False, use_volumetric_lights=False,
+            use_volumetric_shadows=False, volumetric_samples=16,
+            shadow_cube_size='128', shadow_cascade_size='256',
+            use_overscan=False, use_shadow_high_bitdepth=False,
+        )
+        render = dict(resolution_percentage=70,
+                      use_simplify=True, simplify_subdivision_render=0)
+    else:
+        eve = dict(
+            taa_render_samples=32, taa_samples=16, use_gtao=True,
+            use_ssr=False, use_ssr_refraction=False, use_bloom=False,
+            use_motion_blur=False, use_shadows=True,
+            use_soft_shadows=False, use_volumetric_lights=False,
+            use_volumetric_shadows=False, volumetric_samples=32,
+            shadow_cube_size='256', shadow_cascade_size='512',
+            use_overscan=False, use_shadow_high_bitdepth=False,
+        )
+        render = dict(resolution_percentage=100,
+                      use_simplify=True, simplify_subdivision_render=1)
+    # Save the original profile once. When upgrading from v1, supplement newly
+    # tracked keys BEFORE changing them, without overwriting existing backup.
+    if BACKUP_KEY not in scene:
+        scene[BACKUP_KEY] = json.dumps(_snapshot(scene))
+    else:
+        backup = json.loads(scene[BACKUP_KEY])
+        current = _snapshot(scene)
+        changed = False
+        for section in ('eevee', 'render'):
+            backup.setdefault(section, {})
+            for key, value in current[section].items():
+                if key not in backup[section]:
+                    backup[section][key] = value
+                    changed = True
+        if changed:
+            scene[BACKUP_KEY] = json.dumps(backup)
+    scene.render.engine = 'BLENDER_EEVEE'  # 3.5.x EEVEE, not EEVEE Next
+    _apply_values(scene.eevee, eve)
+    _apply_values(scene.render, render)
+
+
+class FT_OT_Generate(bpy.types.Operator):
+    bl_idname = 'forest_turbo.generate'
+    bl_label = 'Generate / Update Forest'
+    bl_description = 'Build shared instanced forest and optional decimated distant LOD'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        t0 = time.perf_counter()
+        s = context.scene.forest_turbo
+        scene = context.scene
+        terrain, sources = s.ft_terrain, s.ft_sources
+        if not _eligible_mesh(terrain):
+            self.report({'ERROR'}, 'Choose a mesh terrain first')
+            return {'CANCELLED'}
+        if sources is None or len(sources.objects) < 1:
+            self.report({'ERROR'}, 'Choose a collection containing at least one tree mesh')
+            return {'CANCELLED'}
+        if len(sources.children) > 0 or any(o.type != 'MESH' for o in sources.objects):
+            self.report({'ERROR'}, 'Tree collection: direct mesh objects only, no nested collections')
+            return {'CANCELLED'}
+        if terrain in sources.objects or (s.ft_output and s.ft_output in sources.objects):
+            self.report({'ERROR'}, 'Terrain/output cannot also be a source tree')
+            return {'CANCELLED'}
+        if s.ft_scale_min > s.ft_scale_max:
+            self.report({'ERROR'}, 'Minimum scale exceeds maximum scale')
+            return {'CANCELLED'}
+        need_camera = (s.ft_camera_cull or s.ft_min_pixels_enabled or
+                       s.ft_render_distance_enabled or s.ft_lod_enabled)
+        if need_camera and scene.camera is None:
+            self.report({'ERROR'}, 'Assign an active camera for LOD/culling, or disable these options')
+            return {'CANCELLED'}
+        if (s.ft_camera_cull or s.ft_min_pixels_enabled) and scene.camera.data.type not in {'PERSP', 'ORTHO'}:
+            self.report({'ERROR'}, 'Culling supports perspective and orthographic cameras only')
+            return {'CANCELLED'}
+
+        new_proxy = None
+        old_proxy = s.ft_lod_collection
+        # Already-low-poly trees gain little from an extra LOD render branch.
+        lod_worthwhile = (s.ft_lod_enabled and
+                         any(len(obj.data.polygons) > 250 for obj in sources.objects))
+        try:
+            points = _sample_points(s, terrain, context.evaluated_depsgraph_get())
+            before = len(points)
+            counts = dict(outside=0, tiny=0, distant=0)
+            if s.ft_camera_cull or s.ft_min_pixels_enabled or s.ft_render_distance_enabled:
+                points, counts = _camera_cull(scene, points, sources, s)
+            if lod_worthwhile:
+                new_proxy = _build_proxy_collection(context, sources, s)
+            result = _create_or_update_forest(context, points, sources, s, new_proxy, counts)
+            s.ft_lod_collection = new_proxy
+            if old_proxy and old_proxy != new_proxy:
+                _cleanup_proxy_collection(old_proxy)
+        except Exception as exc:
+            if new_proxy is not None and new_proxy != s.ft_lod_collection:
+                _cleanup_proxy_collection(new_proxy)
+            self.report({'ERROR'}, 'Forest generation failed: %s' % exc)
+            return {'CANCELLED'}
+
+        seconds = time.perf_counter() - t0
+        self.report({'INFO'}, 'Forest: %d / %d trees, %d pruned; generated in %.2fs' %
+                    (len(points), before, before - len(points), seconds))
+        if s.ft_lod_enabled and not lod_worthwhile:
+            self.report({'INFO'}, 'LOD skipped: original trees are already low-poly')
+        print('[Forest Turbo] %d trees; %d pruned; LOD=%s; %.3f seconds' %
+              (len(points), before - len(points), bool(new_proxy), seconds))
+        return {'FINISHED'}
+
+
+class FT_OT_ProfileSuper(bpy.types.Operator):
+    bl_idname = 'forest_turbo.profile_super'
+    bl_label = 'SUPER TURBO EEVEE'
+    bl_description = '50% image width/height (25% pixel count), 8 samples, no shadows/AO/SSR'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        _profile(context.scene, 'super')
+        self.report({'INFO'}, 'SUPER TURBO enabled (50% resolution, 8 samples); original settings saved')
+        return {'FINISHED'}
+
+
+class FT_OT_OptimizeShot(bpy.types.Operator):
+    bl_idname = 'forest_turbo.optimize_shot'
+    bl_label = 'Optimize Current Camera Shot'
+    bl_description = 'Prune invisible/tiny trees for active camera and apply SUPER TURBO preset'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        s = context.scene.forest_turbo
+        if context.scene.camera is None:
+            self.report({'ERROR'}, 'A camera is required')
+            return {'CANCELLED'}
+        old_cull, old_pixels = s.ft_camera_cull, s.ft_min_pixels_enabled
+        s.ft_camera_cull = True
+        s.ft_min_pixels_enabled = True
+        result = bpy.ops.forest_turbo.generate()
+        if 'FINISHED' not in result:
+            s.ft_camera_cull = old_cull
+            s.ft_min_pixels_enabled = old_pixels
+            return {'CANCELLED'}
+        _profile(context.scene, 'super')
+        self.report({'INFO'}, 'Current camera optimized; regenerate if camera moves')
+        return {'FINISHED'}
+
+
+class FT_OT_RestoreAllTrees(bpy.types.Operator):
+    bl_idname = 'forest_turbo.restore_all_trees'
+    bl_label = 'Regenerate All Trees'
+    bl_description = 'Remove camera, tiny-tree and render-distance pruning; regenerate full forest'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        s = context.scene.forest_turbo
+        old = (s.ft_camera_cull, s.ft_min_pixels_enabled, s.ft_render_distance_enabled)
+        s.ft_camera_cull = False
+        s.ft_min_pixels_enabled = False
+        s.ft_render_distance_enabled = False
+        result = bpy.ops.forest_turbo.generate()
+        if 'FINISHED' not in result:
+            s.ft_camera_cull, s.ft_min_pixels_enabled, s.ft_render_distance_enabled = old
+            return {'CANCELLED'}
+        self.report({'INFO'}, 'Full forest regenerated; EEVEE profile unchanged')
+        return {'FINISHED'}
+
+
+class FT_OT_ProfileFast(bpy.types.Operator):
+    bl_idname = 'forest_turbo.profile_fast'
+    bl_label = 'Turbo EEVEE'
+    bl_description = 'Fast EEVEE: no shadows/AO/reflections; 70% resolution, 16 samples'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        _profile(context.scene, "fast")
+        self.report({'INFO'}, 'Turbo EEVEE enabled. Original values saved for Restore.')
+        return {'FINISHED'}
+
+
+class FT_OT_ProfileBalanced(bpy.types.Operator):
+    bl_idname = 'forest_turbo.profile_balanced'
+    bl_label = 'Balanced EEVEE'
+    bl_description = 'Keeps economical shadows and SSAO but turns off expensive effects'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        _profile(context.scene, "balanced")
+        self.report({'INFO'}, 'Balanced EEVEE enabled. Original values saved for Restore.')
+        return {'FINISHED'}
+
+
+class FT_OT_ProfileRestore(bpy.types.Operator):
+    bl_idname = 'forest_turbo.profile_restore'
+    bl_label = 'Restore EEVEE Settings'
+    bl_description = 'Restore settings recorded before the first Forest Turbo EEVEE preset'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        scene = context.scene
+        if BACKUP_KEY not in scene:
+            self.report({'WARNING'}, 'No saved EEVEE settings')
+            return {'CANCELLED'}
+        try:
+            backup = json.loads(scene[BACKUP_KEY])
+            scene.render.engine = backup['render_engine']
+            _apply_values(scene.eevee, backup['eevee'])
+            _apply_values(scene.render, backup['render'])
+            del scene[BACKUP_KEY]
+        except Exception as exc:
+            self.report({'ERROR'}, 'Cannot restore saved settings: %s' % exc)
+            return {'CANCELLED'}
+        self.report({'INFO'}, 'Original render settings restored')
+        return {'FINISHED'}
+
+
+# Small, self-contained demonstration assets: no downloads or external models.
+def _build_tree_mesh(name, trunk_height, crown_height, crown_radius, wood, leaves):
+    vertices, faces, face_mats = [], [], []
+
+    def cone(radius_bottom, radius_top, zbottom, ztop, segments, material_index):
+        first = len(vertices)
+        for z, rad in ((zbottom, radius_bottom), (ztop, radius_top)):
+            for i in range(segments):
+                phi = math.tau * i / segments
+                vertices.append((rad * math.cos(phi), rad * math.sin(phi), z))
+        for i in range(segments):
+            j = (i + 1) % segments
+            faces.append((first + i, first + j,
+                          first + segments + j, first + segments + i))
+            face_mats.append(material_index)
+        faces.append(tuple(first + i for i in range(segments - 1, -1, -1)))
+        face_mats.append(material_index)
+        faces.append(tuple(first + segments + i for i in range(segments)))
+        face_mats.append(material_index)
+
+    cone(0.16, 0.11, 0.0, trunk_height, 7, 0)
+    for i in range(3):
+        bottom = trunk_height * (0.45 + i * 0.25)
+        cone(crown_radius * (1.0 - 0.18 * i), 0.015,
+             bottom, bottom + crown_height * 0.72, 9, 1)
+    mesh = bpy.data.meshes.new(name + ' Mesh')
+    mesh.from_pydata(vertices, [], faces)
+    mesh.update()
+    mesh.materials.append(wood)
+    mesh.materials.append(leaves)
+    for i, index in enumerate(face_mats):
+        mesh.polygons[i].material_index = index
+    return mesh
+
+
+def _material(name, diffuse_rgba):
+    mat = bpy.data.materials.new(name)
+    mat.diffuse_color = diffuse_rgba
+    mat.use_nodes = True
+    shader = mat.node_tree.nodes.get('Principled BSDF')
+    if shader:
+        shader.inputs['Base Color'].default_value = diffuse_rgba
+        shader.inputs['Roughness'].default_value = 0.9
+    return mat
+
+
+class FT_OT_Demo(bpy.types.Operator):
+    bl_idname = 'forest_turbo.demo'
+    bl_label = 'Create Demo Terrain + 3 Trees'
+    bl_description = 'Creates a simple mesh terrain and three low-poly sample trees'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        from mathutils import Euler
+        scene = context.scene
+        demo = bpy.data.collections.new('Forest Turbo | Demo')
+        scene.collection.children.link(demo)
+        sources = bpy.data.collections.new('Forest Turbo | Demo Tree Sources')
+        demo.children.link(sources)
+        resolution = 55
+        verts, faces = [], []
+        for y in range(resolution + 1):
+            for x in range(resolution + 1):
+                xx = -100.0 + 200.0 * x / resolution
+                yy = -100.0 + 200.0 * y / resolution
+                zz = 1.8 * math.sin(xx / 22) * math.cos(yy / 27)
+                verts.append((xx, yy, zz))
+        for y in range(resolution):
+            for x in range(resolution):
+                i = y * (resolution + 1) + x
+                faces.append((i, i + 1, i + resolution + 2, i + resolution + 1))
+        ground_mesh = bpy.data.meshes.new('Forest Turbo | Demo Ground Mesh')
+        ground_mesh.from_pydata(verts, [], faces)
+        ground_mesh.update()
+        ground_mesh.materials.append(_material('Forest Turbo | Earth', (0.13, 0.22, 0.10, 1)))
+        ground = bpy.data.objects.new('Forest Turbo | Demo Ground', ground_mesh)
+        demo.objects.link(ground)
+
+        wood = _material('Forest Turbo | Wood', (0.19, 0.10, 0.04, 1))
+        greens = [(0.035, 0.16, 0.055, 1),
+                  (0.08, 0.23, 0.055, 1),
+                  (0.035, 0.12, 0.10, 1)]
+        for i, col in enumerate(greens):
+            leaves = _material('Forest Turbo | Foliage %d' % (i + 1), col)
+            mesh = _build_tree_mesh('Demo Tree %d' % (i + 1),
+                                    4.2 + i * 0.8, 3.6 + i * 0.4,
+                                    1.8 + i * 0.2, wood, leaves)
+            tree = bpy.data.objects.new('Forest Turbo | Prototype %d' % (i + 1), mesh)
+            sources.objects.link(tree)
+            # Keep raw prototypes outside the shot. Collection Info -> Reset Children
+            # removes their world placement from the scattered instances.
+            tree.location = (250.0 + i * 7.0, 250.0, 0.0)
+        if scene.camera is None:
+            camera_data = bpy.data.cameras.new('Forest Turbo | Demo Camera')
+            camera = bpy.data.objects.new('Forest Turbo | Demo Camera', camera_data)
+            demo.objects.link(camera)
+            camera.location = (120, -160, 115)
+            target = Vector((0, 0, 0))
+            direction = target - camera.location
+            camera.rotation_euler = direction.to_track_quat('-Z', 'Y').to_euler()
+            camera_data.type = 'ORTHO'
+            camera_data.ortho_scale = 180.0
+            scene.camera = camera
+        if not any(o.type == 'LIGHT' for o in scene.objects):
+            light = bpy.data.lights.new('Forest Turbo | Sun', 'SUN')
+            sun = bpy.data.objects.new('Forest Turbo | Sun', light)
+            demo.objects.link(sun)
+            sun.rotation_euler = Euler((math.radians(30), math.radians(-20), math.radians(25)))
+            light.energy = 2.0
+        props = scene.forest_turbo
+        props.ft_terrain = ground
+        props.ft_sources = sources
+        self.report({'INFO'}, 'Demo ready. Click Generate / Update Forest.')
+        return {'FINISHED'}
+
+
+class FT_PG_Properties(bpy.types.PropertyGroup):
+    ft_terrain: PointerProperty(
+        name='Terrain', type=bpy.types.Object,
+        description='Mesh surface on which the tree bases are placed',
+        poll=lambda self, obj: obj.type == 'MESH')
+    ft_sources: PointerProperty(
+        name='Tree Source Collection', type=bpy.types.Collection,
+        description='One or more mesh tree prototypes with origins at trunk bases')
+    ft_output: PointerProperty(name='Generated Forest', type=bpy.types.Object)
+    ft_lod_collection: PointerProperty(name='Generated LOD Sources', type=bpy.types.Collection)
+    ft_tree_count: IntProperty(name='Trees', default=3000, min=1, max=200000)
+    ft_seed: IntProperty(name='Seed', default=42, min=0, max=1000000)
+    ft_scale_min: FloatProperty(name='Smallest Scale', default=0.75, min=0.01, max=100.0)
+    ft_scale_max: FloatProperty(name='Largest Scale', default=1.30, min=0.01, max=100.0)
+    ft_spacing: FloatProperty(name='Min XY Distance', default=1.7, min=0.0,
+                              max=100.0, subtype='DISTANCE')
+    ft_max_slope: FloatProperty(name='Max Slope (degrees)', default=48.0, min=0.0,
+                                max=90.0, description='Maximum terrain slope in degrees')
+    ft_preview_stride: IntProperty(name='Preview Every Nth', default=8, min=1, max=100,
+                                   description='Show only every Nth tree in viewport; final render uses all')
+    ft_lod_enabled: BoolProperty(name='Distant LOD', default=True,
+                                 description='Render distant trees with automatically decimated proxy meshes')
+    ft_lod_distance: FloatProperty(name='Full-detail Distance', default=100.0,
+                                   min=1.0, max=100000.0, subtype='DISTANCE')
+    ft_lod_ratio: FloatProperty(name='Distant Mesh Ratio', default=0.15,
+                                min=0.02, max=0.90, subtype='FACTOR',
+                                description='Decimate distant models to this approximate face ratio')
+    ft_min_pixels_enabled: BoolProperty(name='Cull Tiny Trees', default=False,
+                                        description='Remove trees whose projected bounding sphere is smaller than the threshold; static')
+    ft_min_pixel_height: FloatProperty(name='Tiny Threshold (px)', default=3.0,
+                                       min=0.1, max=50.0,
+                                       description='Minimum projected sphere diameter in image pixels')
+    ft_render_distance_enabled: BoolProperty(name='Limit Render Distance', default=False,
+                                             description='Hard distance cutoff; can remove distant forest and shadows')
+    ft_render_max_distance: FloatProperty(name='Maximum Depth', default=500.0,
+                                          min=1.0, max=100000.0, subtype='DISTANCE')
+    ft_camera_cull: BoolProperty(name='Camera Culling (Static)', default=False,
+                                 description='Keep only points visible in CURRENT camera; regenerate after camera moves')
+    ft_cull_margin: FloatProperty(name='Culling Margin', default=0.15, min=0.0, max=2.0,
+                                  description='Extra normalized screen margin to retain edge trees and nearby shadows')
+
+
+class FT_PT_Panel(bpy.types.Panel):
+    bl_label = 'Forest Turbo 2 | BFA 3.5.1'
+    bl_idname = 'FT_PT_forest_turbo'
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'Forest Turbo'
+
+    def draw(self, context):
+        layout = self.layout
+        s = context.scene.forest_turbo
+        layout.label(text='Shared instanced tree geometry', icon='OUTLINER_OB_MESH')
+        layout.prop(s, 'ft_terrain')
+        layout.prop(s, 'ft_sources')
+        row = layout.row(align=True)
+        row.prop(s, 'ft_tree_count')
+        row.prop(s, 'ft_seed')
+        row = layout.row(align=True)
+        row.prop(s, 'ft_scale_min')
+        row.prop(s, 'ft_scale_max')
+        row = layout.row(align=True)
+        row.prop(s, 'ft_spacing')
+        row.prop(s, 'ft_max_slope')
+        layout.prop(s, 'ft_preview_stride')
+
+        lod_box = layout.box()
+        lod_box.label(text='Real final-render acceleration', icon='MOD_DECIM')
+        lod_box.prop(s, 'ft_lod_enabled')
+        if s.ft_lod_enabled:
+            lod_box.prop(s, 'ft_lod_distance')
+            lod_box.prop(s, 'ft_lod_ratio')
+        lod_box.prop(s, 'ft_camera_cull')
+        if s.ft_camera_cull:
+            lod_box.prop(s, 'ft_cull_margin')
+        lod_box.prop(s, 'ft_min_pixels_enabled')
+        if s.ft_min_pixels_enabled:
+            lod_box.prop(s, 'ft_min_pixel_height')
+        lod_box.prop(s, 'ft_render_distance_enabled')
+        if s.ft_render_distance_enabled:
+            lod_box.prop(s, 'ft_render_max_distance')
+        layout.operator('forest_turbo.generate', icon='PARTICLES')
+        if s.ft_output and s.ft_output.get(FOREST_MARKER):
+            layout.label(text='Generated: %d trees' % s.ft_output.get('ft_instances', 0), icon='CHECKMARK')
+            layout.prop(s, 'ft_output')
+            if s.ft_camera_cull or s.ft_min_pixels_enabled or s.ft_render_distance_enabled:
+                removed = sum(s.ft_output.get('ft_cull_' + key, 0) for key in ('outside', 'tiny', 'distant'))
+                layout.label(text='Pruned at generation: %d' % removed)
+        layout.operator('forest_turbo.restore_all_trees', icon='LOOP_BACK')
+
+        box = layout.box()
+        box.label(text='EEVEE 3.5 profiles (restore available)', icon='RENDER_STILL')
+        box.operator('forest_turbo.optimize_shot', icon='CAMERA_DATA')
+        box.operator('forest_turbo.profile_super', icon='PLAY')
+        row = box.row(align=True)
+        row.operator('forest_turbo.profile_fast', icon='PLAY')
+        row.operator('forest_turbo.profile_balanced', icon='SHADING_RENDERED')
+        box.operator('forest_turbo.profile_restore', icon='LOOP_BACK')
+        box.label(text='SUPER: 50% size, 8 samples, no shadows.')
+        box.label(text='Camera pruning: regenerate after moving camera.')
+        layout.separator()
+        layout.operator('forest_turbo.demo', icon='MESH_GRID')
+        layout.label(text='Full geometry near; simplified LOD far.')
+        layout.label(text='Viewport subset only; render uses all KEPT trees.')
+
+
+CLASSES = (
+    FT_PG_Properties, FT_OT_Generate, FT_OT_ProfileSuper, FT_OT_OptimizeShot,
+    FT_OT_RestoreAllTrees, FT_OT_ProfileFast,
+    FT_OT_ProfileBalanced, FT_OT_ProfileRestore, FT_OT_Demo,
+    FT_PT_Panel,
+)
+
+
+def register():
+    if bpy.app.version[:2] != (3, 5):
+        print('[Forest Turbo] Designed for Bforartists/Blender 3.5.x, got %s' %
+              (bpy.app.version_string,))
+    for cls in CLASSES:
+        bpy.utils.register_class(cls)
+    bpy.types.Scene.forest_turbo = PointerProperty(type=FT_PG_Properties)
+
+
+def unregister():
+    del bpy.types.Scene.forest_turbo
+    for cls in reversed(CLASSES):
+        bpy.utils.unregister_class(cls)
+
+
+if __name__ == '__main__':
+    register()
