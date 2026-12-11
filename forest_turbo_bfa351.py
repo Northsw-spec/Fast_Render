@@ -1039,7 +1039,7 @@ class FT_OT_OptimizeShot(bpy.types.Operator):
 class FT_OT_OptimizeAnimation(bpy.types.Operator):
     bl_idname = 'forest_turbo.optimize_animation'
     bl_label = 'Optimize Entire Animation'
-    bl_description = 'Conservative camera-path union; time-stable LOD; fast EEVEE 3.5 render preset'
+    bl_description = 'Conservative camera-path union; fixed LOD; optional faster EEVEE preset'
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -1056,7 +1056,8 @@ class FT_OT_OptimizeAnimation(bpy.types.Operator):
             if 'FINISHED' not in result:
                 settings.ft_animation_enabled, settings.ft_camera_cull = previous
                 return {'CANCELLED'}
-            _profile(scene, 'animation')
+            if settings.ft_auto_animation_profile:
+                _profile(scene, 'animation')
         except Exception as exc:
             settings.ft_animation_enabled, settings.ft_camera_cull = previous
             self.report({'ERROR'}, 'Animation optimization failed: %s' % exc)
@@ -1306,6 +1307,9 @@ class FT_PG_Properties(bpy.types.PropertyGroup):
                                  description='Animation: union across all sampled frames; still: current frame only')
     ft_animation_enabled: BoolProperty(name='Animation-safe Mode', default=True,
                                        description='Sample camera path; preserve tree IDs and use fixed LOD for all frames')
+    ft_auto_animation_profile: BoolProperty(
+        name='Apply Animation Fast EEVEE', default=False,
+        description='Opt in to lighting/sample changes; OFF keeps your existing final-render quality for fair geometry benchmarks')
     ft_animation_segmented: BoolProperty(
         name='Temporal Culling (16 Segments)', default=True,
         description='Render only tree instances potentially visible in the current time segment')
@@ -1347,6 +1351,7 @@ class FT_PT_Panel(bpy.types.Panel):
             row.prop(s, 'ft_animation_step')
             row.prop(s, 'ft_animation_lod_guard')
             layout.prop(s, 'ft_animation_segmented')
+            layout.prop(s, 'ft_auto_animation_profile')
             if s.ft_animation_step != 1 and s.ft_animation_segmented:
                 layout.label(text='Temporal segments require step 1; falling back to whole clip.', icon='INFO')
             if s.ft_animation_step != 1:
