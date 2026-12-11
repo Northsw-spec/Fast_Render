@@ -452,7 +452,7 @@ def _max_tree_radius(sources, maximum_scale):
     return max(0.5, radius * maximum_scale * 1.25)
 
 
-def _camera_cull(scene, points, sources, settings):
+def _camera_cull(scene, points, sources, settings, return_indices=False):
     """Static final-shot pruning; sphere/frustum tests avoid trunk-only culling.
 
     Returns new points and counts. Keep objects overlapping the near plane,
@@ -488,7 +488,7 @@ def _camera_cull(scene, points, sources, settings):
     projected_height = scene.render.resolution_y * scene.render.resolution_percentage / 100.0
     kept = []
     counts = dict(outside=0, tiny=0, distant=0)
-    for p in points:
+    for index, p in enumerate(points):
         v = inv @ p
         d = -v.z
         if settings.ft_render_distance_enabled and (d - radius) > settings.ft_render_max_distance:
@@ -524,7 +524,7 @@ def _camera_cull(scene, points, sources, settings):
             if px < settings.ft_min_pixel_height:
                 counts['tiny'] += 1
                 continue
-        kept.append(p)
+        kept.append(index if return_indices else p)
     return kept, counts
 
 
@@ -555,7 +555,7 @@ def _animation_frames(start, end, step):
 
 
 def _animation_plan(scene, points, sources, settings, use_pruning,
-                    segmented=False):
+                    segmented=False, compute_lod=True):
     """Precompute conservative animation-wide visibility and fixed per-tree LOD.
 
     Reused by all rendered frames. No frame-change handler or per-frame rebuild.
@@ -579,7 +579,6 @@ def _animation_plan(scene, points, sources, settings, use_pruning,
     radius = _max_tree_radius(sources, settings.ft_scale_max)
     minimum_distances = [float('inf')] * len(points)
     retained = set() if use_pruning else set(range(len(points)))
-    indices = {tuple(p): i for i, p in enumerate(points)}
     try:
         for frame in frames:
             scene.frame_set(frame)
@@ -587,15 +586,16 @@ def _animation_plan(scene, points, sources, settings, use_pruning,
             if camera is None or camera.data.type not in {'PERSP', 'ORTHO'}:
                 raise ValueError('Camera must stay perspective or orthographic over animation')
             origin = camera.matrix_world.translation
-            for i, point in enumerate(points):
-                d = (point - origin).length
-                if d < minimum_distances[i]:
-                    minimum_distances[i] = d
+            if compute_lod:
+                for i, point in enumerate(points):
+                    d = (point - origin).length
+                    if d < minimum_distances[i]:
+                        minimum_distances[i] = d
             if use_pruning:
-                visible, _ = _camera_cull(scene, points, sources, settings)
+                visible_ids, _ = _camera_cull(
+                    scene, points, sources, settings, return_indices=True)
                 bucket = (frame - scene.frame_start) // segment_span
-                for point in visible:
-                    idx = indices[tuple(point)]
+                for idx in visible_ids:
                     retained.add(idx)
                     if masks is not None:
                         masks[idx] |= 1 << bucket
@@ -606,7 +606,8 @@ def _animation_plan(scene, points, sources, settings, use_pruning,
     # Keep detailed tree if it EVER approaches the transition. A guard radius
     # stops crowns near the threshold from being over-simplified.
     cutoff = settings.ft_lod_distance + radius + settings.ft_animation_lod_guard
-    far_flags = [minimum_distances[i] > cutoff for i in selected_ids]
+    far_flags = ([minimum_distances[i] > cutoff for i in selected_ids]
+                 if compute_lod else None)
     counts = dict(outside=len(points) - len(selected_ids), tiny=0, distant=0)
     selected_masks = [masks[i] for i in selected_ids] if masks is not None else None
     return (filtered, selected_ids, far_flags, counts, len(frames),
@@ -1148,16 +1149,16 @@ class FT_OT_Generate(bpy.types.Operator):
                     use_segments = (s.ft_animation_segmented and need_pruning and
                                     s.ft_animation_step == 1)
                     points, point_ids, fixed_flags, counts, sampled, segment_masks, segment_span = _animation_plan(
-                        scene, points, sources, s, need_pruning, use_segments)
+                        scene, points, sources, s, need_pruning, use_segments,
+                        compute_lod=lod_worthwhile)
                     print('[Forest Turbo] Animation inspected %d frames; %d preserved trees' %
                           (sampled, len(points)))
                 # No camera-path walk is needed when all points stay visible
                 # and no expensive geometry needs LOD classification.
             elif s.ft_camera_cull or s.ft_min_pixels_enabled or s.ft_render_distance_enabled:
-                retained, counts = _camera_cull(scene, points, sources, s)
-                lookup = {tuple(p): i for i, p in enumerate(points)}
-                points = retained
-                point_ids = [lookup[tuple(p)] for p in points]
+                point_ids, counts = _camera_cull(
+                    scene, points, sources, s, return_indices=True)
+                points = [points[index] for index in point_ids]
             if lod_worthwhile:
                 new_proxy = _build_proxy_collection(context, sources, s)
             result = _create_or_update_forest(context, points, sources, s, new_proxy,
