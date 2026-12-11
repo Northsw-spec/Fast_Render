@@ -797,6 +797,8 @@ class FT_OT_Generate(bpy.types.Operator):
                          any(len(obj.data.polygons) > 250 for obj in sources.objects))
         try:
             points = _sample_points(s, terrain, context.evaluated_depsgraph_get())
+            if not points:
+                raise ValueError('No trees placed: reduce spacing or slope constraint')
             before = len(points)
             counts = dict(outside=0, tiny=0, distant=0)
             point_ids = list(range(len(points)))
@@ -806,12 +808,15 @@ class FT_OT_Generate(bpy.types.Operator):
             if s.ft_animation_enabled:
                 need_pruning = (s.ft_camera_cull or s.ft_min_pixels_enabled or
                                 s.ft_render_distance_enabled)
-                use_segments = (s.ft_animation_segmented and need_pruning and
-                                s.ft_animation_step == 1)
-                points, point_ids, fixed_flags, counts, sampled, segment_masks, segment_span = _animation_plan(
-                    scene, points, sources, s, need_pruning, use_segments)
-                print('[Forest Turbo] Animation inspected %d frames; %d preserved trees' %
-                      (sampled, len(points)))
+                if need_pruning or lod_worthwhile:
+                    use_segments = (s.ft_animation_segmented and need_pruning and
+                                    s.ft_animation_step == 1)
+                    points, point_ids, fixed_flags, counts, sampled, segment_masks, segment_span = _animation_plan(
+                        scene, points, sources, s, need_pruning, use_segments)
+                    print('[Forest Turbo] Animation inspected %d frames; %d preserved trees' %
+                          (sampled, len(points)))
+                # No camera-path walk is needed when all points stay visible
+                # and no expensive geometry needs LOD classification.
             elif s.ft_camera_cull or s.ft_min_pixels_enabled or s.ft_render_distance_enabled:
                 retained, counts = _camera_cull(scene, points, sources, s)
                 lookup = {tuple(p): i for i, p in enumerate(points)}
