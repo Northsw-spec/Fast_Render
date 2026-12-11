@@ -37,6 +37,9 @@ def main():
     props.ft_animation_step = 1
     props.ft_animation_segmented = True
     props.ft_camera_cull = True
+    # Deliberately test the shadow-risk opt-in to exercise the 16-bit path.
+    # This is a throwaway demo scene, not a recommended user default.
+    props.ft_allow_shadow_culling = True
     assert 'FINISHED' in bpy.ops.forest_turbo.optimize_animation()
     output = props.ft_output
     assert output and output.get('forest_turbo_generated_v1')
