@@ -45,7 +45,7 @@ The best interactive profile depends on the work: Solid-shading is fast for plac
 
 ## Animation optimization pipeline
 
-- **One deterministic point cloud:** no per-frame tree generation, no `Realize Instances`. Index-based pruning also correctly handles two separately identified trees occupying the same location.
+- **One deterministic point cloud:** no per-frame tree generation, no `Realize Instances`. Index-based pruning also correctly handles two separately identified trees occupying the same location. The point mesh and integer attributes are bulk-written with Blender 3.5 `foreach_set` instead of per-point Python/RNA loops for faster forest building.
 - **Persistent tree IDs:** source variant, scale and rotation randomness uses `ft_tree_id`, not reindexed position after culling.
 - **Temporally stable LOD:** for each tree, the shortest distance to the camera over all sampled frames determines one high/low-poly choice for the complete animation; no distance-threshold model swaps mid-shot. A user-configurable guard band retains full detail near the limit.
 - **Temporal Geometry Nodes selection:** for 16 consecutive animation *segments*, a 16-bit per-tree `ft_chunk_mask` represents whether the tree is potentially visible in that segment. The Geometry Nodes `Scene Time` node selects the active segment during playback/render. This is evaluated as Geometry Nodes work (typically CPU-side in Blender 3.5), not a guaranteed GPU compute acceleration. No Python frame-change handler, and **no per-frame point-mesh rebuild**.
