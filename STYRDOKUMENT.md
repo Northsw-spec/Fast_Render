@@ -39,7 +39,7 @@ Open-source-tillägget Forest Turbo ska göra skogsscener med tusentals instanse
 ### 4.2b Animation: 16 tidssegment utan Python-handler
 - Partitionera den fullständiga frame-rangen i högst **16 tidssegment**. Varje trädpunkts 16-bitarsmask markerar segment där trädet är synligt under **någon** av segmentets samplade bildrutor.
 - Beräkna masken vid Generera/Optimize Entire Animation och spara i punktattributet `ft_chunk_mask`.
-- Kör `GeometryNodeInputSceneTime` och numerisk bitextraktion i Geometry Nodes, före `Instance on Points`, så att varje rendering visar endast kandidater för det aktuella segmentet.
+- Kör `GeometryNodeInputSceneTime` och numerisk bitextraktion i Geometry Nodes, före `Instance on Points`, så att varje rendering visar endast kandidater för det aktuella segmentet. **Detta är en nodutvärdering per bildruta, inte GPU-beräknad culling.** Kostnaden för nodutvärdering måste jämföras mot sparat renderarbete.
 - Uppdatera inte punktmesh med Python per bildruta. Om `ft_animation_step > 1` får segmentläge inte aktiveras; fall tillbaka till helklippets union och varna.
 - Alla 16 maskbitar måste representeras exakt som 0–65535 för att undvika flyttalsprecisionsfel. För bildrutor utanför förberett intervall varna tydligt.
 - Om en trädkrona ger felaktiga synliga artefakter vid segmentgränser, öka frustummarginal eller stäng av segmentculling. Detta är inte bevisad GPU-speedup förrän mätning finns.
