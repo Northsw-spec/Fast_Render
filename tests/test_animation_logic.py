@@ -14,7 +14,8 @@ selected = [FUNCS[name] for name in (
     '_apply_foliage_alpha_clip', '_restore_foliage_materials',
     '_animation_culling_policy', '_viewport_snapshot', '_viewport_apply',
     '_viewport_key', '_viewport_enable', '_viewport_restore',
-    '_apply_values', '_update_viewport_stride', '_segment_usage')]
+    '_apply_values', '_update_viewport_stride', '_segment_usage',
+    '_enable_persistent_only')]
 ns = {}
 exec(compile(ast.Module(body=selected, type_ignores=[]), str(SOURCE), 'exec'), ns)
 
@@ -349,6 +350,36 @@ class AnimationTests(unittest.TestCase):
         self.assertIn("near_gate.operation = 'AND'", source)
         self.assertIn("far_gate.operation = 'OR'", source)
         self.assertIn("links.new(viewport_id.outputs['Attribute'], mod.inputs[0])", source)
+
+    def test_persistent_only_keeps_f12_quality_and_restores_backup(self):
+        class FakeScene(dict):
+            def __init__(self):
+                super().__init__()
+                self.objects = []
+                self.eevee = SimpleNamespace(taa_render_samples=64)
+                self.render = SimpleNamespace(engine='BLENDER_EEVEE',
+                                              use_persistent_data=False,
+                                              resolution_percentage=100)
+        scene = FakeScene()
+        ns['BACKUP_KEY'] = '_cache_backup'
+        ns['EEVEE_KEYS'] = ('taa_render_samples',)
+        ns['RENDER_KEYS'] = ('resolution_percentage', 'use_persistent_data')
+        ns['json'] = json
+        ns['_enable_persistent_only'](scene)
+        self.assertTrue(scene.render.use_persistent_data)
+        self.assertEqual(scene.render.resolution_percentage, 100)
+        self.assertEqual(scene.eevee.taa_render_samples, 64)
+        backup = json.loads(scene['_cache_backup'])
+        self.assertFalse(backup['render']['use_persistent_data'])
+        self.assertEqual(backup['render']['resolution_percentage'], 100)
+        ns['_enable_persistent_only'](scene)
+        self.assertFalse(json.loads(scene['_cache_backup'])['render']['use_persistent_data'])
+
+    def test_persistent_only_rejects_non_eevee(self):
+        scene = SimpleNamespace(render=SimpleNamespace(
+            engine='CYCLES', use_persistent_data=False))
+        with self.assertRaisesRegex(ValueError, 'BLENDER_EEVEE'):
+            ns['_enable_persistent_only'](scene)
 
     def test_animation_profile_has_persistent_data(self):
         source = SOURCE.read_text(encoding='utf-8')
