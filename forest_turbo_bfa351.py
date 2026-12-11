@@ -1086,6 +1086,111 @@ class FT_OT_ViewportRestore(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def _segment_usage(masks, segments=16):
+    """Count potential visible instances per animation segment (not FPS)."""
+    return [sum(1 for mask in masks if mask & (1 << index))
+            for index in range(segments)]
+
+
+def _scene_diagnostic_text(scene, settings):
+    """Only factual mesh counts and transparent *estimates*, not timing claims."""
+    output = settings.ft_output
+    if output is None or not output.get(FOREST_MARKER) or output.type != 'MESH':
+        raise ValueError('Generate the forest first')
+    n = len(output.data.vertices)
+    source = settings.ft_sources
+    high = [obj for obj in source.objects if obj.type == 'MESH'] if source else []
+    proxy_source = settings.ft_lod_collection
+    low = ([obj for obj in proxy_source.objects if obj.type == 'MESH']
+           if proxy_source is not None else [])
+    avg_high = (sum(len(obj.data.polygons) for obj in high) / len(high)
+                if high else 0)
+    avg_low = (sum(len(obj.data.polygons) for obj in low) / len(low)
+               if low else avg_high)
+    lod_attr = output.data.attributes.get('ft_lod_far')
+    far = (sum(1 for row in lod_attr.data if row.value)
+           if lod_attr is not None else 0)
+    near = n - far
+    estimated_faces = int(near * avg_high + far * avg_low)
+    ids = output.data.attributes.get('ft_tree_id')
+    stride = max(1, settings.ft_preview_stride)
+    viewport_points = (sum(1 for row in ids.data if row.value % stride == 0)
+                       if ids is not None else (n + stride - 1) // stride)
+    masks = output.data.attributes.get('ft_chunk_mask')
+    segments = (_segment_usage([row.value for row in masks.data])
+                if masks is not None else None)
+    materials = _forest_source_materials(source)
+    blend = sum(1 for mat in materials
+                if getattr(mat, 'blend_method', None) == 'BLEND')
+    source_modifiers = sum(len(obj.modifiers) for obj in high)
+    lines = [
+        'FOREST TURBO — DIAGNOSTICS (snapshot, not a measured benchmark)',
+        'Scene: %s | Frame range: %d–%d' % (
+            scene.name, scene.frame_start, scene.frame_end),
+        'Stored tree positions: %d' % n,
+        '3D View visible point budget (stable IDs): %d / %d (stride %d)' %
+        (viewport_points, n, stride),
+        'Source species: %d | Distinct shared materials: %d' %
+        (len(high), len(materials)),
+        'Estimated raw-source faces / tree: %.1f' % avg_high,
+        'Estimated low-LOD faces / tree: %.1f' % avg_low,
+        'Near high-LOD point count: %d | Low-LOD point count: %d' %
+        (near, far),
+        'APPROXIMATE face-instance count / final frame: %d' % estimated_faces,
+        'Source modifier stacks: %d (may affect real evaluated geometry)' %
+        source_modifiers,
+        'Alpha Blend source materials: %d (possible transparency bottleneck)' %
+        blend,
+        'Viewport proxy-only: %s' %
+        bool(output.get('ft_lod_enabled') and settings.ft_viewport_proxy_only),
+        'Final EEVEE samples: %s | Viewport EEVEE samples: %s' %
+        (getattr(scene.eevee, 'taa_render_samples', '?'),
+         getattr(scene.eevee, 'taa_samples', '?')),
+    ]
+    if segments is not None:
+        used_segments = [number for number in segments if number]
+        lines.extend([
+            'Temporal masks: ENABLED',
+            'Candidates per used segment: min=%d, max=%d, mean=%.1f' %
+            (min(used_segments), max(used_segments),
+             sum(used_segments) / len(used_segments))
+            if used_segments else 'No tree visible in any temporal segment',
+            'Potentially visible point counts by segment: %s' % segments,
+        ])
+    else:
+        lines.append('Temporal masks: DISABLED (all retained points used)')
+    lines.extend([
+        'IMPORTANT: face counts are estimates based on raw source mesh polygons,',
+        'not evaluated tris, alpha overdraw, draw calls, VRAM, GPU occupancy,',
+        'actual render times, or guaranteed saved frames.',
+        'Use the two benchmark scripts for real timing comparisons.',
+    ])
+    return '\n'.join(lines) + '\n'
+
+
+class FT_OT_Diagnostics(bpy.types.Operator):
+    bl_idname = 'forest_turbo.diagnostics'
+    bl_label = 'Analyze Forest Workload'
+    bl_description = 'Generate a read-only estimated scene workload report (not a GPU benchmark)'
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        try:
+            content = _scene_diagnostic_text(
+                context.scene, context.scene.forest_turbo)
+            datablock = bpy.data.texts.get('Forest Turbo | Workload Report')
+            if datablock is None:
+                datablock = bpy.data.texts.new('Forest Turbo | Workload Report')
+            datablock.clear()
+            datablock.write(content)
+        except Exception as exc:
+            self.report({'ERROR'}, 'Cannot analyze forest: %s' % exc)
+            return {'CANCELLED'}
+        print(content)
+        self.report({'INFO'}, 'Workload report written to Text datablock / system console')
+        return {'FINISHED'}
+
+
 class FT_OT_Generate(bpy.types.Operator):
     bl_idname = 'forest_turbo.generate'
     bl_label = 'Generate / Update Forest'
@@ -1607,6 +1712,7 @@ class FT_PT_Panel(bpy.types.Panel):
                 removed = sum(s.ft_output.get('ft_cull_' + key, 0) for key in ('outside', 'tiny', 'distant'))
                 layout.label(text='Pruned at generation: %d' % removed)
         layout.operator('forest_turbo.restore_all_trees', icon='LOOP_BACK')
+        layout.operator('forest_turbo.diagnostics', icon='TEXT')
 
         box = layout.box()
         box.label(text='EEVEE 3.5 profiles (restore available)', icon='RENDER_STILL')
@@ -1645,7 +1751,7 @@ CLASSES = (
     FT_PG_Properties, FT_OT_Generate, FT_OT_ProfileSuper, FT_OT_OptimizeShot,
     FT_OT_OptimizeAnimation, FT_OT_RestoreAllTrees, FT_OT_ProfileAnimation,
     FT_OT_FoliageClip, FT_OT_FoliageRestore, FT_OT_ViewportTurbo,
-    FT_OT_ViewportRestore, FT_OT_ProfileFast,
+    FT_OT_ViewportRestore, FT_OT_Diagnostics, FT_OT_ProfileFast,
     FT_OT_ProfileBalanced, FT_OT_ProfileRestore, FT_OT_Demo,
     FT_PT_Panel,
 )
