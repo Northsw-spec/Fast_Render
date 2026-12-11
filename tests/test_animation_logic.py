@@ -12,7 +12,9 @@ selected = [FUNCS[name] for name in (
     '_animation_frames', '_animation_plan',
     '_snapshot', '_apply_light_shadows', '_forest_source_materials',
     '_apply_foliage_alpha_clip', '_restore_foliage_materials',
-    '_animation_culling_policy')]
+    '_animation_culling_policy', '_viewport_snapshot', '_viewport_apply',
+    '_viewport_key', '_viewport_enable', '_viewport_restore',
+    '_apply_values')]
 ns = {}
 exec(compile(ast.Module(body=selected, type_ignores=[]), str(SOURCE), 'exec'), ns)
 
@@ -222,6 +224,75 @@ class AnimationTests(unittest.TestCase):
             scene, allow_shadow_culling=True)[0])
         scene.render.use_motion_blur = False
         self.assertEqual(ns['_animation_culling_policy'](scene), (True, None))
+
+    def test_viewport_profile_is_reversible_and_does_not_change_f12(self):
+        class SceneDict(dict):
+            def __init__(self):
+                super().__init__()
+                self.eevee = SimpleNamespace(taa_samples=16, taa_render_samples=64)
+        class Area:
+            type = 'VIEW_3D'
+            def __init__(self, shading_type):
+                self.spaces = SimpleNamespace(active=SimpleNamespace(
+                    type='VIEW_3D',
+                    shading=SimpleNamespace(type=shading_type, light='MATCAP',
+                                            color_type='RANDOM', show_shadows=True,
+                                            show_cavity=True,
+                                            show_specular_highlight=True),
+                    overlay=SimpleNamespace(show_overlays=True)))
+            def as_pointer(self):
+                return id(self)
+        scene = SceneDict()
+        area = Area('MATERIAL')
+        screen = SimpleNamespace(name='Layout', areas=[area])
+        ns['VIEWPORT_BACKUP_KEY'] = '_view_test'
+        ns['VIEWPORT_SHADE_KEYS'] = ('type', 'light', 'color_type',
+                                     'show_shadows', 'show_cavity',
+                                     'show_specular_highlight')
+        ns['VIEWPORT_OVERLAY_KEYS'] = ('show_overlays',)
+        ns['json'] = json
+        self.assertEqual(ns['_viewport_enable'](
+            scene, screen, area, preview_samples=4), 'Layout|0')
+        space = area.spaces.active
+        self.assertEqual(space.shading.type, 'SOLID')
+        self.assertFalse(space.overlay.show_overlays)
+        self.assertEqual(scene.eevee.taa_samples, 4)
+        self.assertEqual(scene.eevee.taa_render_samples, 64)
+        self.assertEqual(ns['_viewport_enable'](
+            scene, screen, area, preview_samples=2), 'Layout|0')
+        self.assertEqual(ns['_viewport_restore'](scene, [screen]), (1, []))
+        self.assertEqual(space.shading.type, 'MATERIAL')
+        self.assertEqual(space.shading.light, 'MATCAP')
+        self.assertEqual(space.shading.color_type, 'RANDOM')
+        self.assertTrue(space.shading.show_shadows)
+        self.assertTrue(space.overlay.show_overlays)
+        self.assertEqual(scene.eevee.taa_samples, 16)
+        self.assertEqual(scene.eevee.taa_render_samples, 64)
+        self.assertNotIn('_view_test', scene)
+
+    def test_viewport_restore_retains_missing_layout_backup(self):
+        class SceneDict(dict):
+            eevee = SimpleNamespace(taa_samples=2)
+        scene = SceneDict()
+        ns['VIEWPORT_BACKUP_KEY'] = '_view_test'
+        ns['json'] = json
+        scene['_view_test'] = json.dumps({
+            'areas': {'OldLayout|0': {'shading': {'type': 'MATERIAL'},
+                                      'overlay': {'show_overlays': True}}},
+            'taa_samples': 32})
+        restored, missing = ns['_viewport_restore'](scene, [])
+        self.assertEqual((restored, missing), (0, ['OldLayout|0']))
+        self.assertEqual(scene.eevee.taa_samples, 32)
+        self.assertIn('_view_test', scene)
+
+    def test_viewport_proxy_render_separation_structural(self):
+        source = SOURCE.read_text(encoding='utf-8')
+        self.assertIn("ft_viewport_proxy_only", source)
+        self.assertIn("is_viewport.outputs['Is Viewport']", source)
+        self.assertIn("not_viewport.operation = 'NOT'", source)
+        self.assertIn("near_gate.operation = 'AND'", source)
+        self.assertIn("far_gate.operation = 'OR'", source)
+        self.assertIn("links.new(viewport_id.outputs['Attribute'], mod.inputs[0])", source)
 
     def test_animation_profile_has_persistent_data(self):
         source = SOURCE.read_text(encoding='utf-8')
