@@ -2,7 +2,7 @@
 bl_info = {
     "name": "Forest Turbo - Bforartists 3.5.1",
     "author": "OpenAI",
-    "version": (2, 2, 0),
+    "version": (2, 3, 0),
     "blender": (3, 5, 0),
     "location": "3D View > Sidebar (N) > Forest Turbo",
     "description": "Animation-stable instanced forests, conservative camera-path culling and EEVEE 3.5 presets",
@@ -23,6 +23,7 @@ from mathutils import Vector
 
 # Scene custom property (not a global application preference): stored in .blend.
 BACKUP_KEY = "_forest_turbo_eevee_backup_v1"
+MATERIAL_BACKUP_KEY = "_forest_turbo_foliage_backup_v1"
 FOREST_MARKER = "forest_turbo_generated_v1"
 NODE_MARKER = "forest_turbo_node_group_v1"
 PROXY_MARKER = "forest_turbo_lod_collection_v2"
@@ -664,7 +665,8 @@ EEVEE_KEYS = (
     'use_overscan', 'use_shadow_high_bitdepth',
 )
 RENDER_KEYS = ('resolution_percentage', 'use_simplify',
-               'simplify_subdivision_render')
+               'simplify_subdivision_render', 'use_persistent_data',
+               'use_high_quality_normals')
 
 
 def _snapshot(scene):
@@ -727,7 +729,8 @@ def _profile(scene, mode):
             use_overscan=False, use_shadow_high_bitdepth=False,
         )
         render = dict(resolution_percentage=100,
-                      use_simplify=True, simplify_subdivision_render=0)
+                      use_simplify=True, simplify_subdivision_render=0,
+                      use_persistent_data=True, use_high_quality_normals=False)
     elif mode == "super":
         eve = dict(
             taa_render_samples=8, taa_samples=4, use_gtao=False,
@@ -786,6 +789,120 @@ def _profile(scene, mode):
     snapshot = json.loads(scene[BACKUP_KEY])
     _apply_light_shadows(scene, snapshot.get('lights', {}),
                          disable=mode != 'balanced')
+
+
+def _forest_source_materials(collection):
+    """Unique materials actually assigned to source tree object slots."""
+    if collection is None:
+        return []
+    found = {}
+    for obj in collection.objects:
+        if obj.type != 'MESH':
+            continue
+        for slot in obj.material_slots:
+            material = slot.material
+            if material is not None:
+                found[material.name] = material
+    return [found[name] for name in sorted(found)]
+
+
+def _apply_foliage_alpha_clip(scene, source_collection, threshold):
+    """Optional EEVEE 3.5 alpha-sorting reduction, with persistent rollback.
+
+    Intentional shared-material change: other scenes/objects using the same
+    datablock are affected until restore. Never touches nodes or mesh geometry.
+    Only BLEND is converted; OPAQUE, CLIP and HASHED are untouched.
+    """
+    if not 0.0 <= threshold <= 1.0:
+        raise ValueError('Alpha threshold must be between 0 and 1')
+    backups = json.loads(scene[MATERIAL_BACKUP_KEY]) if MATERIAL_BACKUP_KEY in scene else {}
+    modified = 0
+    for material in _forest_source_materials(source_collection):
+        if not hasattr(material, 'blend_method') or material.blend_method != 'BLEND':
+            continue
+        if material.name not in backups:
+            backups[material.name] = {
+                'blend_method': material.blend_method,
+                'alpha_threshold': getattr(material, 'alpha_threshold', 0.5),
+            }
+        # Write backup BEFORE making changes, so partial failures are reversible.
+        scene[MATERIAL_BACKUP_KEY] = json.dumps(backups)
+        material.blend_method = 'CLIP'
+        if hasattr(material, 'alpha_threshold'):
+            material.alpha_threshold = threshold
+        modified += 1
+    return modified
+
+
+def _restore_foliage_materials(scene, material_lookup):
+    """Return (restored, missing), preserving missing entries for later recovery."""
+    if MATERIAL_BACKUP_KEY not in scene:
+        return 0, []
+    backups = json.loads(scene[MATERIAL_BACKUP_KEY])
+    missing = []
+    restored = 0
+    for name, state in list(backups.items()):
+        material = material_lookup.get(name)
+        if material is None:
+            missing.append(name)
+            continue
+        try:
+            if hasattr(material, 'blend_method'):
+                material.blend_method = state['blend_method']
+            if hasattr(material, 'alpha_threshold'):
+                material.alpha_threshold = float(state['alpha_threshold'])
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            missing.append(name)
+            continue
+        restored += 1
+        del backups[name]
+    if backups:
+        scene[MATERIAL_BACKUP_KEY] = json.dumps(backups)
+    else:
+        del scene[MATERIAL_BACKUP_KEY]
+    return restored, missing
+
+
+class FT_OT_FoliageClip(bpy.types.Operator):
+    bl_idname = 'forest_turbo.foliage_alpha_clip'
+    bl_label = 'Foliage: Alpha Blend -> Clip'
+    bl_description = 'Opt-in: use alpha clip for tree BLEND materials. Quality changes; affects shared material users. Reversible'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        settings = context.scene.forest_turbo
+        if settings.ft_sources is None:
+            self.report({'ERROR'}, 'Choose a Tree Source Collection first')
+            return {'CANCELLED'}
+        try:
+            count = _apply_foliage_alpha_clip(
+                context.scene, settings.ft_sources, settings.ft_alpha_clip_threshold)
+        except Exception as exc:
+            self.report({'ERROR'}, 'Alpha conversion failed, use Restore Foliage: %s' % exc)
+            return {'CANCELLED'}
+        self.report({'INFO'}, 'Converted %d BLEND materials to CLIP (shared materials affected)' % count)
+        return {'FINISHED'}
+
+
+class FT_OT_FoliageRestore(bpy.types.Operator):
+    bl_idname = 'forest_turbo.foliage_restore'
+    bl_label = 'Restore Foliage Materials'
+    bl_description = 'Restore tree material blend settings from the persistent backup'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        try:
+            restored, missing = _restore_foliage_materials(
+                context.scene, bpy.data.materials)
+        except Exception as exc:
+            self.report({'ERROR'}, 'Cannot restore foliage: %s' % exc)
+            return {'CANCELLED'}
+        if missing:
+            self.report({'WARNING'}, '%d restored, %d missing materials; backup retained' %
+                        (restored, len(missing)))
+        else:
+            self.report({'INFO'}, 'Restored %d foliage materials' % restored)
+        return {'FINISHED'}
 
 
 class FT_OT_Generate(bpy.types.Operator):
@@ -1165,6 +1282,10 @@ class FT_PG_Properties(bpy.types.PropertyGroup):
                                 max=90.0, description='Maximum terrain slope in degrees')
     ft_preview_stride: IntProperty(name='Preview Every Nth', default=8, min=1, max=100,
                                    description='Show only every Nth tree in viewport; final render uses all')
+    ft_alpha_clip_threshold: FloatProperty(
+        name='Foliage Clip Threshold', default=0.5,
+        min=0.0, max=1.0, subtype='FACTOR',
+        description='BLEND -> CLIP material conversion threshold, affects shared material users')
     ft_lod_enabled: BoolProperty(name='Distant LOD', default=True,
                                  description='Render distant trees with automatically decimated proxy meshes')
     ft_lod_distance: FloatProperty(name='Full-detail Distance', default=100.0,
@@ -1269,6 +1390,14 @@ class FT_PT_Panel(bpy.types.Panel):
         row.operator('forest_turbo.profile_fast', icon='PLAY')
         row.operator('forest_turbo.profile_balanced', icon='SHADING_RENDERED')
         box.operator('forest_turbo.profile_restore', icon='LOOP_BACK')
+        box.label(text='Animation: full resolution, persistent data on.')
+        box.label(text='Persistent data uses more RAM/VRAM; monitor memory.')
+        foliage_box = layout.box()
+        foliage_box.label(text='Foliage transparency (optional)', icon='MATERIAL')
+        foliage_box.prop(s, 'ft_alpha_clip_threshold')
+        foliage_box.operator('forest_turbo.foliage_alpha_clip', icon='MODIFIER')
+        foliage_box.operator('forest_turbo.foliage_restore', icon='LOOP_BACK')
+        foliage_box.label(text='Clip changes silhouettes and shared materials.')
         box.label(text='Animation: 100% size, 24 samples, shadows off.')
         box.label(text='SUPER: 50% size, 8 samples, no shadows.')
         box.label(text='Re-optimize after camera path / frame range changes.')
@@ -1283,7 +1412,7 @@ class FT_PT_Panel(bpy.types.Panel):
 CLASSES = (
     FT_PG_Properties, FT_OT_Generate, FT_OT_ProfileSuper, FT_OT_OptimizeShot,
     FT_OT_OptimizeAnimation, FT_OT_RestoreAllTrees, FT_OT_ProfileAnimation,
-    FT_OT_ProfileFast,
+    FT_OT_FoliageClip, FT_OT_FoliageRestore, FT_OT_ProfileFast,
     FT_OT_ProfileBalanced, FT_OT_ProfileRestore, FT_OT_Demo,
     FT_PT_Panel,
 )
