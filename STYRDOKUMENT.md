@@ -1,0 +1,84 @@
+# STYRDOKUMENT – Fast_Render
+
+Version: 2026-12-11. Målplattform: **Bforartists 3.5.1 / Blender 3.5.1 API**, render-motor **BLENDER_EEVEE**.
+
+## 1. Projektmål
+Open-source-tillägget Forest Turbo ska göra skogsscener med tusentals instanser snabbare vid **animationens slutrendering**. Optimera verkliga flaskhalsar i bildrutetid, minne och scene-dependency-updates. Varken viewport-FPS eller lågt samplesvärde i sig är bevis på effektivare animation. Ändringar får inte tyst förstöra bildrutor.
+
+## 2. Versionslåsning och backward compatibility
+- Primär miljö: Bforartists 3.5.1. Använd endast 3.5-API; `NodeTree.inputs.new`, `Scene.eevee`, `scene.render.engine='BLENDER_EEVEE'`. Inget EEVEE Next/4.x API utan versionshanterat separat stöd.
+- Registrering och avregistrering måste fungera utan läckande handlers.
+- Blender 3.5.x får användas för lokala automatiserade API-tester, men får **inte** utges för att vara ett Bforartists 3.5.1-test.
+
+## 3. En enda PR (hård regel)
+- Endast repo: `Northsw-spec/Fast_Render`.
+- Endast **PR #1**: `feature/animation-safe-eevee-forest` -> `main`.
+- Ingen andra PR, inget direktarbete i main, ingen merge, rebase/force-push, stängning eller auto-merge utan uttryckligt användarbeslut.
+- Om en PR inte kan uppdateras: dokumentera konkret fel och avvakta ny instruktion; öppna aldrig ersättnings-PR automatiskt.
+- Håll commits små och förståeliga inom samma PR; checka status och fortsätt produktivt utan passiv Actions-väntan.
+
+## 4. Arkitekturbeslut
+### 4.1 Scengenerering
+- Trädens väldefinierade källor är direkta meshobjekt i en vald Collection.
+- Skapa en punktmesh och en Geometry Nodes-modifierare; instanser ska återanvända källmesh.
+- Plantering: deterministiskt seed; viktad sampling över terrängtrianglarnas världsarea; bounded attempts; avståndstest och lutningsgräns.
+- Varje punkt har ett **beständigt träd-ID** för stabil art/rotation/skala även vid culling eller ombyggnad. ID får inte baseras på ny, komprimerad mesh-indexering.
+- Förvaltade datablock märks; råkällor och material får inte muteras.
+
+### 4.2 Animation: konservativ union-culling
+- Animationsintervall = inklusive `scene.frame_start` till `scene.frame_end` eller explicita start/slut.
+- Beräkna punktens visibility för **varje samplad bildruta** och behåll om den kan vara synlig på någon ruta; ta aldrig bara aktuell kameras synliga punkter.
+- Räkna med faktisk kameratransform/lins per bildruta, ortografisk och perspektiv.
+- Ta konservativ hänsyn till maximal trädkrona och vald överskärmsmarginal.
+- Samplingssteg >1 är tillåtet som opt-in men kan missa snabba kamerarörelser; markera som risk.
+- Animationsbanan kan ha rörelse under shutter/subframe som helt saknas vid integer-sampling. Safe-default: ingen temporal motion blur; dokumentera och erbjud extra marginal/sampling när detta används.
+- Undvik upprepad generering per frame: **bygg en enda statisk tillåtna-punkter-mängd för klippet**.
+- Återställ scenernas ursprungliga bildruta även om bearbetning misslyckas.
+- Dynamisk kamera, ny kamera eller ändrad kamerabana efter optimering kräver ny optimering. Tydlig UI-varning.
+
+### 4.3 Animation: temporalt stabil LOD
+- LOD får inte blinka vid tröskeln när kameran rör sig.
+- Standard: beräkna minsta kameradistans under animationsintervallet för varje träd och välj **samma LOD-nivå på samtliga bildrutor**.
+- Använd punktattribut på mesh för fast low/high-val, kopplat till Named Attribute-nod i GN.
+- Dynamic-distance-LOD kan endast finnas som val med tydlig flimmervarning. Vårt animationsläge använder alltid konstant klassificering.
+- Transparent bladverk och överlappande trädkronor kan fortfarande dominera GPU. Dokumentera att polygon-LOD inte optimerar allt.
+
+### 4.4 EEVEE 3.5-profiler
+- Minst två profiler: `Animation Fast` (måttlig kvalitetspåverkan) och `Extreme` (t.ex. mycket låga samples och nedsatt renderupplösning).
+- Varje inställning måste finnas i aktuell 3.5-API och kontrolleras med `hasattr`; inte försök sätta inaktuella 4.x-attribut.
+- Spara ursprungliga värden och kunna återställa dem.
+- Skuggor, AO och transparens är medvetna bildkvalitetsval; i skog kan skuggor också påverka culling utanför synfältet.
+- LOD-proxies måste återge varianternas materialindex och lämna source modifier-data orörd. Warn om wind/deformations-modifierare på källträd eftersom råmesh-LOD saknar sådana.
+
+## 5. Säkerhet och integritet
+- Modifiers, scene camera, frame, original mesh, material och användarsamlingar får inte oavsiktligt skrivas över.
+- Allt genererat ska kunna byggas om utan orphan datablocks; genererade samlingar och proxyobjekt ska identifieras.
+- Alla långvariga beräkningar har ändliga gränser och korrekt felmeddelande.
+- På fel: originalbildruta återställs; inga halvfärdiga originalobjekt ändras.
+
+## 6. CI och tester
+Snabba tester i samma PR:
+1. Syntax för samtliga Python-filer.
+2. Isolerad ren Python för frustum/union/LOD-beslut.
+3. Blender 3.5 / Bforartists 3.5.1 smoke när binär finns: addon-install, registrering, generering, modifier-noder, 3 000 instanser, framåt- och bakåtrendering 3–10 bildrutor.
+4. Kontrollera statiska source-ID och LOD-attribut över bildrutor.
+5. Kontrollera återställning av EEVEE-profil och `frame_current` vid undantag.
+6. Inga falska 'PASS' för saknad GPU/runtime.
+
+## 7. Benchmarkkontrakt
+- Mät samma scen före/efter med identiska upplösningar, samples och kvalitet om test av **algoritmisk** acceleration; om kvalitet ändras, märk det separat.
+- Benchmarkscener: 3 000 träd, 10 000 träd, orbit-kamera, fly-through-kamera och stillbild. Inkludera transparent lövverk och tunga träd som separat testfall.
+- Redovisa total render-tid, median per bildruta, p95, minne, generationstid, bildkvalitetens avvikelser och systeminfo. GPU-skalning beror på faktiskt VRAM/driver.
+- Vägra skriva '2× snabbare' eller liknande utan lokala mätningar.
+
+## 8. Prioriterad backlog i PR #1
+P0: dynamisk enbilds-culling får aldrig aktiveras av misstag vid animation; temporal union.
+P0: fast LOD baserad på minimum över klippet och stabila art-ID.
+P1: kamera- och anim-ändringsvarningar, återställning vid fel.
+P1: API-smoke + kort animationsrendering i faktiskt Bforartists.
+P2: optimerat transparent bladverk, material-LOD, shadow-caster separation (endast om validerat).
+P2: valfri animation-cache och datadriven profilbenchmark.
+P3: avancerat fading-system och cellbaserad chunk-culling om det bevisligen ökar prestanda utan flimmer.
+
+## 9. Definition av färdigt
+Funktioner får betecknas implementerade efter granskad kod och tester på relevant nivå. Projektet är inte produktionsklart förrän verklig Bforartists 3.5.1-körning och kort sekvens visat PASS, kvalitetsregressionerna är granskade och speedup på samma maskin är redovisad. PR #1 förblir öppen tills användaren uttryckligen beslutar om merge.
