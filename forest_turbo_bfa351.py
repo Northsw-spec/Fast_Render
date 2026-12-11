@@ -10,6 +10,7 @@ bl_info = {
 }
 
 import bisect
+from array import array
 import json
 import math
 import random
@@ -614,6 +615,21 @@ def _animation_plan(scene, points, sources, settings, use_pruning,
             selected_masks, segment_span if segmented else 0)
 
 
+def _write_int_point_attribute(mesh, name, values):
+    """Blender 3.5 C-level bulk copy for integer point-domain attributes."""
+    attr = mesh.attributes.new(name, 'INT', 'POINT')
+    data = [int(value) for value in values]
+    attr.data.foreach_set('value', data)
+    return attr
+
+
+def _write_point_vertices(mesh, points):
+    """Allocate and copy a vertex-only point mesh without from_pydata loops."""
+    mesh.vertices.add(len(points))
+    coords = array('f', (float(component) for point in points for component in point))
+    mesh.vertices.foreach_set('co', coords)
+
+
 def _create_or_update_forest(context, points, source_collection, settings,
                              proxy_collection=None, counts=None, point_ids=None,
                              fixed_lod_flags=None, segment_masks=None,
@@ -626,28 +642,23 @@ def _create_or_update_forest(context, points, source_collection, settings,
     mesh = bpy.data.meshes.new('Forest Turbo | %d point positions' % len(points))
     group = None
     try:
-        mesh.from_pydata([tuple(p) for p in points], [], [])
+        _write_point_vertices(mesh, points)
         # Blender 3.5 point-domain INT attributes survive node evaluation.
         ids = point_ids if point_ids is not None else list(range(len(points)))
         if len(ids) != len(points):
             raise ValueError('Point ID length mismatch')
-        id_attr = mesh.attributes.new('ft_tree_id', 'INT', 'POINT')
-        for index, value in enumerate(ids):
-            id_attr.data[index].value = int(value)
+        _write_int_point_attribute(mesh, 'ft_tree_id', ids)
         if fixed_lod_flags is not None:
             if len(fixed_lod_flags) != len(points):
                 raise ValueError('Stable LOD length mismatch')
-            lod_attr = mesh.attributes.new('ft_lod_far', 'INT', 'POINT')
-            for index, value in enumerate(fixed_lod_flags):
-                lod_attr.data[index].value = int(bool(value))
+            _write_int_point_attribute(
+                mesh, 'ft_lod_far', (int(bool(v)) for v in fixed_lod_flags))
         if segment_masks is not None:
             if len(segment_masks) != len(points) or not segment_span:
                 raise ValueError('Temporal segment mask mismatch')
-            masks_attr = mesh.attributes.new('ft_chunk_mask', 'INT', 'POINT')
-            for index, value in enumerate(segment_masks):
-                if not 0 <= value <= 65535:
-                    raise ValueError('Temporal segment mask outside 16-bit range')
-                masks_attr.data[index].value = int(value)
+            if any(not 0 <= value <= 65535 for value in segment_masks):
+                raise ValueError('Temporal segment mask outside 16-bit range')
+            _write_int_point_attribute(mesh, 'ft_chunk_mask', segment_masks)
         mesh.update()
         group = _build_nodes(settings, source_collection, proxy_collection,
                              scene.camera, fixed_lod=fixed_lod_flags is not None,
