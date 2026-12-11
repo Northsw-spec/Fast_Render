@@ -3,7 +3,7 @@
 Version: 2026-12-11. Målplattform: **Bforartists 3.5.1 / Blender 3.5.1 API**, render-motor **BLENDER_EEVEE**.
 
 ## 1. Projektmål
-Open-source-tillägget Forest Turbo ska göra skogsscener med tusentals instanser snabbare vid **animationens slutrendering**. Optimera verkliga flaskhalsar i bildrutetid, minne och scene-dependency-updates. Varken viewport-FPS eller lågt samplesvärde i sig är bevis på effektivare animation. Ändringar får inte tyst förstöra bildrutor.
+Open-source-tillägget Forest Turbo ska göra skogsscener med tusentals instanser snabbare vid **animationens slutrendering och interaktiv 3D View**. Optimera verkliga flaskhalsar i bildrutetid, minne och scene-dependency-updates. Varken viewport-FPS eller lågt samplesvärde i sig är bevis på effektivare animation. Ändringar får inte tyst förstöra bildrutor.
 
 ## 2. Versionslåsning och backward compatibility
 - Primär miljö: Bforartists 3.5.1. Använd endast 3.5-API; `NodeTree.inputs.new`, `Scene.eevee`, `scene.render.engine='BLENDER_EEVEE'`. Inget EEVEE Next/4.x API utan versionshanterat separat stöd.
@@ -68,6 +68,18 @@ Open-source-tillägget Forest Turbo ska göra skogsscener med tusentals instanse
 - Med motion blur aktiv ska integer-frame-culling vara avstängd, eftersom kameran/objekt kan exponeras i subframe-tidpunkter som inte föranalyserats.
 - Dokumentera forskningslänkar och säkra slutsatser i [TECHNICAL_RESEARCH.md](TECHNICAL_RESEARCH.md). Blanda inte ihop dokumenterad Blender-funktion med verifierad speedup på användarens GPU.
 - Fria render-profiler och materialoperationer måste vara **reversibla över sparade .blend-filer** när namngivna datablock finns kvar.
+
+### 4.6 3D View-optimering (nytt huvudmål 2.4)
+- Varken `VIEW_3D`-optimering, preview-framträdande eller snabb navigation får sänka resolution, samples, geometri eller annan kvalitet i F12 utan separat uttryckligt val.
+- Använd `GeometryNodeIsViewport` (Blender 3.5 API) för att begränsa instansantalet i viewport. Punkturvalet ska baseras på det permanenta träd-ID:t så att culling inte ger ryckig omfördelning av synliga träd.
+- Om genererade LOD-proxies finns: valbar **enbart viewport** low-poly instansväg även för närliggande träd. F12 ska använda sin separata high/low LOD-klassificering.
+- Densitetsreglage i 3D View ska uppdatera en märkt Geometry Nodes math-node direkt, utan att resampla 3 000–50 000 träd eller återskapa hela nodgrafen.
+- Viewport Turbo ska vara uttrycklig och reversibel: `SpaceView3D.shading.type='SOLID'`, studio light, valfritt overlays OFF, cavity/skuggor OFF, samt `SceneEEVEE.taa_samples` för viewport. **Inte** `taa_render_samples`.
+- Bevara viewport-profiler per screen-område med identifierare och originalinställningar; rapportera när en layoutändring gör full återställning omöjlig. Ändra inte arbetsytor automatiskt.
+- Inget automatiskt aktiverat globalt `scene.render.use_simplify` för viewport, eftersom det kan påverka slutrenderingens kvalitet.
+- Avgränsning: alternativ viewport-proxy kan ha annan form än källmodellen; användaren måste granska geometri och alpha i faktisk EEVEE/Rendered-läge innan leverans.
+- Mät interaktiv prestanda med ett GUI-redraw-test (uppskattad redraw wall time) och renderingsprestanda separat med äkta sekvensrendering. Var transparent med att en redraw-timer inte mäter faktisk GPU-FPS.
+- Diagnostik ska vara beskrivande (punkter, original/proxy-faces, masked points, BLEND-material) och aldrig misstas för GPU-mätvärden.
 
 ## 5. Säkerhet och integritet
 - Modifiers, scene camera, frame, original mesh, material och användarsamlingar får inte oavsiktligt skrivas över.
