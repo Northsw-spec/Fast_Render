@@ -1191,6 +1191,42 @@ class FT_OT_Diagnostics(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def _enable_persistent_only(scene):
+    """Reusable final-render cache without lowering F12 image quality.
+
+    Stored in the same profile backup so Restore EEVEE Settings recovers it.
+    """
+    if scene.render.engine != 'BLENDER_EEVEE':
+        raise ValueError('Select the legacy BLENDER_EEVEE engine first')
+    if not hasattr(scene.render, 'use_persistent_data'):
+        raise ValueError('The current Blender API has no Persistent Data option')
+    if BACKUP_KEY not in scene:
+        scene[BACKUP_KEY] = json.dumps(_snapshot(scene))
+    else:
+        backup = json.loads(scene[BACKUP_KEY])
+        render_backup = backup.setdefault('render', {})
+        if 'use_persistent_data' not in render_backup:
+            render_backup['use_persistent_data'] = scene.render.use_persistent_data
+            scene[BACKUP_KEY] = json.dumps(backup)
+    scene.render.use_persistent_data = True
+
+
+class FT_OT_PersistentOnly(bpy.types.Operator):
+    bl_idname = 'forest_turbo.persistent_only'
+    bl_label = 'Enable Persistent Cache Only'
+    bl_description = 'Keep EEVEE render data between animation frames without altering resolution, samples, lights or materials; may use more memory'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        try:
+            _enable_persistent_only(context.scene)
+        except Exception as exc:
+            self.report({'ERROR'}, 'Cannot enable persistent cache: %s' % exc)
+            return {'CANCELLED'}
+        self.report({'INFO'}, 'Persistent render data enabled; samples/lights unchanged. Monitor RAM/VRAM')
+        return {'FINISHED'}
+
+
 class FT_OT_Generate(bpy.types.Operator):
     bl_idname = 'forest_turbo.generate'
     bl_label = 'Generate / Update Forest'
@@ -1720,6 +1756,7 @@ class FT_PT_Panel(bpy.types.Panel):
             box.operator('forest_turbo.optimize_animation', icon='CAMERA_DATA')
         else:
             box.operator('forest_turbo.optimize_shot', icon='CAMERA_DATA')
+        box.operator('forest_turbo.persistent_only', icon='MEMORY')
         box.operator('forest_turbo.profile_animation', icon='RENDER_ANIMATION')
         box.operator('forest_turbo.profile_super', icon='PLAY')
         row = box.row(align=True)
@@ -1751,7 +1788,8 @@ CLASSES = (
     FT_PG_Properties, FT_OT_Generate, FT_OT_ProfileSuper, FT_OT_OptimizeShot,
     FT_OT_OptimizeAnimation, FT_OT_RestoreAllTrees, FT_OT_ProfileAnimation,
     FT_OT_FoliageClip, FT_OT_FoliageRestore, FT_OT_ViewportTurbo,
-    FT_OT_ViewportRestore, FT_OT_Diagnostics, FT_OT_ProfileFast,
+    FT_OT_ViewportRestore, FT_OT_Diagnostics, FT_OT_PersistentOnly,
+    FT_OT_ProfileFast,
     FT_OT_ProfileBalanced, FT_OT_ProfileRestore, FT_OT_Demo,
     FT_PT_Panel,
 )
