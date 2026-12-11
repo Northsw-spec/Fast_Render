@@ -100,7 +100,7 @@ def _build_nodes(settings, source_collection, proxy_collection=None, camera=None
         links.new(inp.outputs['Geometry'], switch.inputs['False'])
         links.new(delete.outputs['Geometry'], switch.inputs['True'])
 
-        # GPU-side temporal visibility: a 16-bit per-tree mask. Each bit is the
+        # Per-frame Geometry Nodes visibility: a 16-bit tree mask. Each bit is the
         # conservative union of visible frames in a multi-frame segment.
         # Scene Time updates the selection every frame without Python handlers.
         points_output = switch.outputs['Output']
@@ -545,7 +545,7 @@ def _animation_plan(scene, points, sources, settings, use_pruning,
     if segmented and (not use_pruning or settings.ft_animation_step != 1):
         raise ValueError('Temporal segments require camera culling and frame step 1')
     # 16 segments, one exact integer bit per segment in the mesh attribute.
-    # This avoids float32 precision loss in the GPU math-node bit extraction.
+    # This keeps numeric bit extraction exact for 16-bit masks in math nodes.
     segment_span = max(1, (scene.frame_end - scene.frame_start + 16) // 16)
     masks = [0] * len(points) if segmented else None
     previous_frame = scene.frame_current
@@ -1402,7 +1402,7 @@ class FT_PT_Panel(bpy.types.Panel):
         if s.ft_output and s.ft_output.get(FOREST_MARKER):
             layout.label(text='Generated: %d trees' % s.ft_output.get('ft_instances', 0), icon='CHECKMARK')
             if s.ft_output.get('ft_temporal_culling'):
-                layout.label(text='Per-frame GPU culling active (16 segment masks)')
+                layout.label(text='Temporal Geometry Nodes culling active (16 masks)')
             layout.prop(s, 'ft_output')
             if s.ft_camera_cull or s.ft_min_pixels_enabled or s.ft_render_distance_enabled:
                 removed = sum(s.ft_output.get('ft_cull_' + key, 0) for key in ('outside', 'tiny', 'distant'))
