@@ -1,4 +1,4 @@
-# Fast_Render – Forest Turbo 2.3 (animation in EEVEE)
+# Fast_Render – Forest Turbo 2.4 (animation + 3D View in EEVEE)
 
 **Target:** Bforartists **3.5.1**, Blender **3.5.1 Python API**, **EEVEE (BLENDER_EEVEE)**. The source is in `forest_turbo_bfa351.py`. Swedish project governance: [MASTERPROMPT.md](MASTERPROMPT.md) and [STYRDOKUMENT.md](STYRDOKUMENT.md). Technical research and primary-source links: [TECHNICAL_RESEARCH.md](TECHNICAL_RESEARCH.md).
 
@@ -24,9 +24,27 @@
 
 **Optimize Current Camera Shot is deliberately blocked in animation mode** because still-image-only pruning can remove trees from later frames.
 
+## Fast interactive 3D View (NEW in 2.4)
+
+This is **independent of final F12 rendering** and can be enabled in combination with the animation features.
+
+1. In the **3D View instancing controls** panel set **Preview Every Nth** to 8, 16, 32, or larger. This is a **live slider**—no resampling or rebuilding the forest is necessary. It uses permanent source-point IDs, so surviving trees do not randomly change when the forest is camera-pruned.
+2. Keep **Viewport: Always Use Low LOD** ON when a generated LOD source collection exists. Click **Generate / Update Forest** once after changing this toggle; the low-poly branch applies exclusively to 3D View. In the final render, the original high/low LOD decisions remain intact.
+3. For the fastest working view, press **Enable Viewport Turbo**. It switches the current 3D View editor to `SOLID` studio shading, disables expensive cavity/shadows/specular highlights, and optionally hides overlays. It also lowers **viewport-only EEVEE TAA samples** (default 4). Final F12 `taa_render_samples`, render resolution, lights and materials are **not changed**.
+4. To return to the previous settings, press **Restore 3D Views**. Editor snapshots are stored in the scene for recovery; do not rearrange or remove screen areas between enabling and restoring, because area identification is based on Screen name + area index.
+5. Press **Analyze Forest Workload** to create the `Forest Turbo | Workload Report` text datablock and print diagnostic counts (points, source polygons, temporal visibility counts, approximate instanced faces and alpha BLEND materials). These are **estimates, not frame timings**.
+
+The best interactive profile depends on the work: Solid-shading is fast for placement and camera staging, whereas Material Preview and Rendered modes remain necessary to inspect foliage alpha and lighting.
+
+### Tests and measurement
+
+- `scripts/smoke_viewport_bfa351.py`: **interactive GUI-only** functional smoke for 3,000 trees, live density and reversible shading.
+- `scripts/benchmark_viewport.py`: **interactive GUI-only** timed redraw requests and dependency updates. This is a wall-clock approximation, **not an authoritative GPU FPS counter**. Run the same view at the same resolution before and after each change.
+- `scripts/benchmark_animation.py`: actual final-render elapsed times per frame. Run with the **same samples/resolution/shadows** to isolate geometry optimizations.
+
 ## Animation optimization pipeline
 
-- **One deterministic point cloud:** no per-frame tree generation, no `Realize Instances`.
+- **One deterministic point cloud:** no per-frame tree generation, no `Realize Instances`. Index-based pruning also correctly handles two separately identified trees occupying the same location.
 - **Persistent tree IDs:** source variant, scale and rotation randomness uses `ft_tree_id`, not reindexed position after culling.
 - **Temporally stable LOD:** for each tree, the shortest distance to the camera over all sampled frames determines one high/low-poly choice for the complete animation; no distance-threshold model swaps mid-shot. A user-configurable guard band retains full detail near the limit.
 - **Temporal Geometry Nodes selection:** for 16 consecutive animation *segments*, a 16-bit per-tree `ft_chunk_mask` represents whether the tree is potentially visible in that segment. The Geometry Nodes `Scene Time` node selects the active segment during playback/render. This is evaluated as Geometry Nodes work (typically CPU-side in Blender 3.5), not a guaranteed GPU compute acceleration. No Python frame-change handler, and **no per-frame point-mesh rebuild**.
@@ -86,6 +104,8 @@ A meaningful **algorithmic** speedup test uses identical EEVEE samples, resoluti
 - The opt-in foliage material operation modifies **shared Material datablocks**, not only generated forest geometry. Restore from its dedicated button; renamed/deleted material names can require manual recovery.
 - For sequences outside the configured render range the temporal mask may hide trees unexpectedly. Rebuild for the desired interval.
 - Transparent leaves, alphablending, shadows and shaders can dominate GPU time even when instancing reduces memory.
+- A viewport profile does not make F12 faster by itself. Independent final render optimization is controlled by LOD, culling and opt-in EEVEE/material presets.
+- A Blender 3.5 GPU test has not yet been executed in this session. Python syntax checks do not prove the Blender nodes render as expected.
 - A tree group composed of multiple objects must be joined into one mesh before using it as a source variant.
 
 ### Technical references
