@@ -90,7 +90,7 @@ class AnimationTests(unittest.TestCase):
         self.assertEqual(flags, [False])
 
     def test_restores_frame_when_culling_fails(self):
-        def fail(*_):
+        def fail(*_, **kwargs):
             raise RuntimeError('simulated Bforartists evaluation failure')
         ns['_camera_cull'] = fail
         with self.assertRaisesRegex(RuntimeError, 'simulated'):
