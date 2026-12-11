@@ -57,7 +57,8 @@ def _new_random(nodes, data_type, seed, minimum, maximum, loc):
     return node
 
 
-def _build_nodes(settings, source_collection, proxy_collection=None, camera=None, fixed_lod=False):
+def _build_nodes(settings, source_collection, proxy_collection=None, camera=None,
+                 fixed_lod=False, segment_span=0, segment_start=1):
     """One shared point cloud; no Realize Instances; two LOD tiers when enabled."""
     group = bpy.data.node_groups.new('Forest Turbo | Adaptive Instanced Trees', 'GeometryNodeTree')
     group[NODE_MARKER] = True
@@ -98,6 +99,63 @@ def _build_nodes(settings, source_collection, proxy_collection=None, camera=None
         links.new(inp.outputs['Geometry'], switch.inputs['False'])
         links.new(delete.outputs['Geometry'], switch.inputs['True'])
 
+        # GPU-side temporal visibility: a 16-bit per-tree mask. Each bit is the
+        # conservative union of visible frames in a multi-frame segment.
+        # Scene Time updates the selection every frame without Python handlers.
+        points_output = switch.outputs['Output']
+        if segment_span:
+            time_node = nodes.new('GeometryNodeInputSceneTime')
+            time_node.location = (-1050, -1170)
+            offset = nodes.new('ShaderNodeMath')
+            offset.operation = 'SUBTRACT'
+            offset.inputs[1].default_value = segment_start
+            offset.location = (-850, -1170)
+            links.new(time_node.outputs['Frame'], offset.inputs[0])
+            segment = nodes.new('ShaderNodeMath')
+            segment.operation = 'DIVIDE'
+            segment.inputs[1].default_value = segment_span
+            segment.location = (-650, -1170)
+            links.new(offset.outputs[0], segment.inputs[0])
+            bucket = nodes.new('ShaderNodeMath')
+            bucket.operation = 'FLOOR'
+            bucket.location = (-450, -1170)
+            links.new(segment.outputs[0], bucket.inputs[0])
+            power = nodes.new('ShaderNodeMath')
+            power.operation = 'POWER'
+            power.inputs[0].default_value = 2.0
+            power.location = (-250, -1170)
+            links.new(bucket.outputs[0], power.inputs[1])
+            mask_attr = nodes.new('GeometryNodeInputNamedAttribute')
+            mask_attr.data_type = 'INT'
+            mask_attr.inputs['Name'].default_value = 'ft_chunk_mask'
+            mask_attr.location = (-450, -1370)
+            divide = nodes.new('ShaderNodeMath')
+            divide.operation = 'DIVIDE'
+            divide.location = (-40, -1170)
+            links.new(mask_attr.outputs['Attribute'], divide.inputs[0])
+            links.new(power.outputs[0], divide.inputs[1])
+            whole = nodes.new('ShaderNodeMath')
+            whole.operation = 'FLOOR'
+            whole.location = (150, -1170)
+            links.new(divide.outputs[0], whole.inputs[0])
+            bit = nodes.new('ShaderNodeMath')
+            bit.operation = 'MODULO'
+            bit.inputs[1].default_value = 2.0
+            bit.location = (330, -1170)
+            links.new(whole.outputs[0], bit.inputs[0])
+            not_visible = nodes.new('ShaderNodeMath')
+            not_visible.operation = 'LESS_THAN'
+            not_visible.inputs[1].default_value = 0.5
+            not_visible.location = (510, -1170)
+            links.new(bit.outputs[0], not_visible.inputs[0])
+            segment_delete = nodes.new('GeometryNodeDeleteGeometry')
+            segment_delete.domain = 'POINT'
+            segment_delete.mode = 'ALL'
+            segment_delete.location = (680, -1170)
+            links.new(points_output, segment_delete.inputs['Geometry'])
+            links.new(not_visible.outputs[0], segment_delete.inputs['Selection'])
+            points_output = segment_delete.outputs['Geometry']
+
         def collection_info(collection, location):
             info = nodes.new('GeometryNodeCollectionInfo')
             info.location = location
@@ -137,7 +195,7 @@ def _build_nodes(settings, source_collection, proxy_collection=None, camera=None
         def add_instances(collection_node, location, selection_socket=None):
             inst = nodes.new('GeometryNodeInstanceOnPoints')
             inst.location = location
-            links.new(switch.outputs['Output'], inst.inputs['Points'])
+            links.new(points_output, inst.inputs['Points'])
             links.new(_find_socket(collection_node.outputs, 'Instances'), inst.inputs['Instance'])
             inst.inputs['Pick Instance'].default_value = True
             links.new(choice.outputs['Value'], inst.inputs['Instance Index'])
@@ -453,7 +511,8 @@ def _animation_frames(start, end, step):
     return frames
 
 
-def _animation_plan(scene, points, sources, settings, use_pruning):
+def _animation_plan(scene, points, sources, settings, use_pruning,
+                    segmented=False):
     """Precompute conservative animation-wide visibility and fixed per-tree LOD.
 
     Reused by all rendered frames. No frame-change handler or per-frame rebuild.
@@ -466,6 +525,12 @@ def _animation_plan(scene, points, sources, settings, use_pruning):
         raise ValueError('Animation analysis exceeds 12M point-frames; reduce trees or increase sampling step')
     if not scene.camera:
         raise ValueError('Animation analysis requires a scene camera')
+    if segmented and (not use_pruning or settings.ft_animation_step != 1):
+        raise ValueError('Temporal segments require camera culling and frame step 1')
+    # 16 segments, one exact integer bit per segment in the mesh attribute.
+    # This avoids float32 precision loss in the GPU math-node bit extraction.
+    segment_span = max(1, (scene.frame_end - scene.frame_start + 16) // 16)
+    masks = [0] * len(points) if segmented else None
     previous_frame = scene.frame_current
     previous_subframe = scene.frame_subframe
     radius = _max_tree_radius(sources, settings.ft_scale_max)
@@ -485,7 +550,12 @@ def _animation_plan(scene, points, sources, settings, use_pruning):
                     minimum_distances[i] = d
             if use_pruning:
                 visible, _ = _camera_cull(scene, points, sources, settings)
-                retained.update(indices[tuple(p)] for p in visible)
+                bucket = (frame - scene.frame_start) // segment_span
+                for point in visible:
+                    idx = indices[tuple(point)]
+                    retained.add(idx)
+                    if masks is not None:
+                        masks[idx] |= 1 << bucket
     finally:
         scene.frame_set(previous_frame, subframe=previous_subframe)
     selected_ids = sorted(retained)
@@ -495,12 +565,15 @@ def _animation_plan(scene, points, sources, settings, use_pruning):
     cutoff = settings.ft_lod_distance + radius + settings.ft_animation_lod_guard
     far_flags = [minimum_distances[i] > cutoff for i in selected_ids]
     counts = dict(outside=len(points) - len(selected_ids), tiny=0, distant=0)
-    return filtered, selected_ids, far_flags, counts, len(frames)
+    selected_masks = [masks[i] for i in selected_ids] if masks is not None else None
+    return (filtered, selected_ids, far_flags, counts, len(frames),
+            selected_masks, segment_span if segmented else 0)
 
 
 def _create_or_update_forest(context, points, source_collection, settings,
                              proxy_collection=None, counts=None, point_ids=None,
-                             fixed_lod_flags=None):
+                             fixed_lod_flags=None, segment_masks=None,
+                             segment_span=0):
     scene = context.scene
     old = settings.ft_output
     if old and not old.get(FOREST_MARKER):
@@ -523,9 +596,19 @@ def _create_or_update_forest(context, points, source_collection, settings,
             lod_attr = mesh.attributes.new('ft_lod_far', 'INT', 'POINT')
             for index, value in enumerate(fixed_lod_flags):
                 lod_attr.data[index].value = int(bool(value))
+        if segment_masks is not None:
+            if len(segment_masks) != len(points) or not segment_span:
+                raise ValueError('Temporal segment mask mismatch')
+            masks_attr = mesh.attributes.new('ft_chunk_mask', 'INT', 'POINT')
+            for index, value in enumerate(segment_masks):
+                if not 0 <= value <= 65535:
+                    raise ValueError('Temporal segment mask outside 16-bit range')
+                masks_attr.data[index].value = int(value)
         mesh.update()
         group = _build_nodes(settings, source_collection, proxy_collection,
-                             scene.camera, fixed_lod=fixed_lod_flags is not None)
+                             scene.camera, fixed_lod=fixed_lod_flags is not None,
+                             segment_span=segment_span,
+                             segment_start=scene.frame_start)
     except Exception:
         if group is not None and group.users == 0:
             bpy.data.node_groups.remove(group)
@@ -560,6 +643,8 @@ def _create_or_update_forest(context, points, source_collection, settings,
     obj['ft_source_collection'] = source_collection.name
     obj['ft_lod_enabled'] = bool(proxy_collection is not None)
     obj['ft_temporally_fixed_lod'] = bool(fixed_lod_flags is not None)
+    obj['ft_temporal_culling'] = bool(segment_masks is not None)
+    obj['ft_temporal_segment_span'] = int(segment_span)
     obj['ft_animation_range'] = (
         '%d-%d' % (scene.frame_start, scene.frame_end)
         if settings.ft_animation_enabled else 'single-shot')
@@ -716,11 +801,15 @@ class FT_OT_Generate(bpy.types.Operator):
             counts = dict(outside=0, tiny=0, distant=0)
             point_ids = list(range(len(points)))
             fixed_flags = None
+            segment_masks = None
+            segment_span = 0
             if s.ft_animation_enabled:
                 need_pruning = (s.ft_camera_cull or s.ft_min_pixels_enabled or
                                 s.ft_render_distance_enabled)
-                points, point_ids, fixed_flags, counts, sampled = _animation_plan(
-                    scene, points, sources, s, need_pruning)
+                use_segments = (s.ft_animation_segmented and need_pruning and
+                                s.ft_animation_step == 1)
+                points, point_ids, fixed_flags, counts, sampled, segment_masks, segment_span = _animation_plan(
+                    scene, points, sources, s, need_pruning, use_segments)
                 print('[Forest Turbo] Animation inspected %d frames; %d preserved trees' %
                       (sampled, len(points)))
             elif s.ft_camera_cull or s.ft_min_pixels_enabled or s.ft_render_distance_enabled:
@@ -732,7 +821,8 @@ class FT_OT_Generate(bpy.types.Operator):
                 new_proxy = _build_proxy_collection(context, sources, s)
             result = _create_or_update_forest(context, points, sources, s, new_proxy,
                                               counts, point_ids,
-                                              fixed_flags if lod_worthwhile else None)
+                                              fixed_flags if lod_worthwhile else None,
+                                              segment_masks, segment_span)
             s.ft_lod_collection = new_proxy
             if old_proxy and old_proxy != new_proxy:
                 _cleanup_proxy_collection(old_proxy)
@@ -1056,6 +1146,9 @@ class FT_PG_Properties(bpy.types.PropertyGroup):
                                  description='Animation: union across all sampled frames; still: current frame only')
     ft_animation_enabled: BoolProperty(name='Animation-safe Mode', default=True,
                                        description='Sample camera path; preserve tree IDs and use fixed LOD for all frames')
+    ft_animation_segmented: BoolProperty(
+        name='Temporal Culling (16 Segments)', default=True,
+        description='Render only tree instances potentially visible in the current time segment')
     ft_animation_step: IntProperty(name='Sample Every Nth Frame', default=1, min=1, max=200,
                                    description='1 is safest. Larger values may miss trees during fast camera motion')
     ft_animation_lod_guard: FloatProperty(name='LOD Transition Guard', default=10.0,
@@ -1093,6 +1186,9 @@ class FT_PT_Panel(bpy.types.Panel):
             row = layout.row(align=True)
             row.prop(s, 'ft_animation_step')
             row.prop(s, 'ft_animation_lod_guard')
+            layout.prop(s, 'ft_animation_segmented')
+            if s.ft_animation_step != 1 and s.ft_animation_segmented:
+                layout.label(text='Temporal segments require step 1; falling back to whole clip.', icon='INFO')
             if s.ft_animation_step != 1:
                 layout.label(text='Warning: frame skipping may miss moving camera views!', icon='ERROR')
 
@@ -1114,6 +1210,8 @@ class FT_PT_Panel(bpy.types.Panel):
         layout.operator('forest_turbo.generate', icon='PARTICLES')
         if s.ft_output and s.ft_output.get(FOREST_MARKER):
             layout.label(text='Generated: %d trees' % s.ft_output.get('ft_instances', 0), icon='CHECKMARK')
+            if s.ft_output.get('ft_temporal_culling'):
+                layout.label(text='Per-frame GPU culling active (16 segment masks)')
             layout.prop(s, 'ft_output')
             if s.ft_camera_cull or s.ft_min_pixels_enabled or s.ft_render_distance_enabled:
                 removed = sum(s.ft_output.get('ft_cull_' + key, 0) for key in ('outside', 'tiny', 'distant'))
