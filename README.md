@@ -1,5 +1,68 @@
-# Fast Render
+# Fast_Render – Forest Turbo 2.2 (animation in EEVEE)
 
-Bforartists 3.5.1 / Blender 3.5.1 EEVEE animation-oriented forest rendering add-on.
+**Target:** Bforartists **3.5.1**, Blender **3.5.1 Python API**, **EEVEE (BLENDER_EEVEE)**. The source is in `forest_turbo_bfa351.py`. Swedish project governance: [MASTERPROMPT.md](MASTERPROMPT.md) and [STYRDOKUMENT.md](STYRDOKUMENT.md).
 
-This default branch is an intentionally minimal bootstrap. All active development takes place in **one long-lived pull request** until the user explicitly authorizes merging or closing it. Consult `MASTERPROMPT.md` and `STYRDOKUMENT.md` in the active PR branch.
+**ONLY ACTIVE PR:** [#1 – animation-safe EEVEE](https://github.com/Northsw-spec/Fast_Render/pull/1). Development remains in that PR; no merge without explicit user approval.
+
+## Install / update
+
+1. Download `forest_turbo_bfa351.py` from **PR #1's branch** (not `main`).
+2. In Bforartists 3.5.1: Edit → Preferences → Add-ons → Install → choose the Python file, then enable **Forest Turbo**.
+3. In the 3D viewport press **N** → **Forest Turbo**.
+4. Save a separate copy of your `.blend` before first use.
+
+## 3,000-tree animated forest
+
+1. Select the ground mesh in **Terrain** and a source Collection containing **direct mesh tree objects** in **Tree Source Collection**. Objects should have their origin at the base of their trunk; source tree objects should not appear visibly in shot.
+2. Choose **Trees = 3000**. Set **Animation-safe Mode ON**.
+3. Assign the active scene camera. Set `scene.frame_start` / `scene.frame_end` before generating. Start with **Sample Every Nth Frame = 1**.
+4. Set **Distant LOD ON** if your trees have significant polygon counts. Set distance and ratio, for example distance 100 m and ratio 0.15; test visual fidelity.
+5. Keep **Temporal Culling (16 Segments) ON** and press **Optimize Entire Animation**. This computes a conservative camera-path visibility plan and applies the full-resolution Animation Fast EEVEE profile.
+6. Render a short preview (3–10 frames) first. Then use **Render → Render Animation**. Regenerate after camera-path, camera, sample interval or frame range changes.
+
+**Optimize Current Camera Shot is deliberately blocked in animation mode** because still-image-only pruning can remove trees from later frames.
+
+## Animation optimization pipeline
+
+- **One deterministic point cloud:** no per-frame tree generation, no `Realize Instances`.
+- **Persistent tree IDs:** source variant, scale and rotation randomness uses `ft_tree_id`, not reindexed position after culling.
+- **Temporally stable LOD:** for each tree, the shortest distance to the camera over all sampled frames determines one high/low-poly choice for the complete animation; no distance-threshold model swaps mid-shot. A user-configurable guard band retains full detail near the limit.
+- **Temporal GPU selection:** for 16 consecutive animation *segments*, a 16-bit per-tree `ft_chunk_mask` represents whether the tree is potentially visible in that segment. The Geometry Nodes `Scene Time` node selects the active segment during playback/render. No Python frame-change handler, and **no per-frame point-mesh rebuild**.
+- **Conservative frustum:** bounding sphere, camera type, view framing and configurable screen margin. Trees potentially visible in **any frame in a segment** remain present in that segment.
+- **Subsample caution:** if Sample Every Nth Frame > 1, temporal GPU segmentation switches off; whole-animation union still works but can miss fast camera movements between sampled frames. Use step 1 for production.
+- **Render-distance and tiny-pixel culling:** optional but may cause visible disappearance or missing shadows. Disabled by default.
+- **LOD proxies:** create an automatically decimated mesh for each heavy prototype once; originals untouched. Proxy geometry does **not** copy source deformation/wind modifier stacks.
+
+For very wide or orbiting camera paths the 16-segment mask can lose its benefit: many trees may be needed in each segment. Enable/disable it and benchmark on the real scene.
+
+## Render profiles
+
+| Profile | Output resolution | Samples | Shadows / SSAO / SSR | Intended use |
+|---|---:|---:|---|---|
+| Animation Fast | 100% | 24 | Off | Faster full-size animation, reduced lighting detail |
+| Turbo | 70% | 16 | Off | Fast preview |
+| SUPER TURBO | 50% | 8 | Off | Extremely fast but noticeably lower quality |
+| Balanced | 100% | 32 | Shadows and AO on, SSR off | Quality comparison |
+
+The add-on only sets settings available in the 3.5 EEVEE API. **Restore EEVEE Settings** restores the pre-profile settings, while **Regenerate All Trees** reverses geometry pruning. Profiles may significantly change lighting, silhouettes and temporal aliasing: compare frames, not just wall-clock time.
+
+## Test status
+
+- A fast GitHub Actions workflow compiles the add-on and runs standard-library tests for animation frame selection, LOD stability, 16-bit masks, exception-safe frame restoration and structural invariants.
+- **NOT YET RUNTIME-VERIFIED in Bforartists 3.5.1.** Python syntax/logic tests are not a Blender geometry-node API or GPU render test.
+- **NO measured final-render speedup** is available yet. Do not confuse lower resolution or fewer EEVEE samples with an apples-to-apples algorithmic performance gain.
+
+## Known limitations
+
+- Animated/source mesh deformation (e.g. wind modifiers) is not propagated to automatically decimated proxies; source `Collection Info` can still be animated, but check visually.
+- Frustum planning samples actual integer camera frames; subframe motion blur is not covered. The animation profile disables motion blur. Camera switches and panorama projection are not supported by the culling path.
+- Re-run Optimize Entire Animation when changing camera movement, lens, render range, tree positions or source scale.
+- For sequences outside the configured render range the temporal mask may hide trees unexpectedly. Rebuild for the desired interval.
+- Transparent leaves, alphablending, shadows and shaders can dominate GPU time even when instancing reduces memory.
+- A tree group composed of multiple objects must be joined into one mesh before using it as a source variant.
+
+### Technical references
+
+- Bforartists 3.5.1: https://www.bforartists.de/bforartists-3-version-3-5-1/
+- Blender 3.5 EEVEE API: https://docs.blender.org/api/3.5/bpy.types.SceneEEVEE.html
+- Blender 3.5 Named Attribute API: https://docs.blender.org/api/3.5/bpy.types.GeometryNodeInputNamedAttribute.html
