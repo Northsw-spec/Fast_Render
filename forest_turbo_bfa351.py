@@ -502,6 +502,22 @@ def _camera_cull(scene, points, sources, settings):
     return kept, counts
 
 
+def _animation_culling_policy(scene, allow_shadow_culling=False):
+    """Safely gate visibility pruning for camera blur and off-screen shadows.
+
+    Return (allowed, reason). Fixed LOD still works when pruning is skipped.
+    """
+    if (getattr(getattr(scene, 'eevee', None), 'use_motion_blur', False) or
+            getattr(getattr(scene, 'render', None), 'use_motion_blur', False)):
+        return False, 'Motion blur is on; integer-frame visibility cannot guarantee subframe coverage'
+    if not allow_shadow_culling:
+        for obj in scene.objects:
+            if (obj.type == 'LIGHT' and getattr(obj.data, 'use_shadow', False)
+                    and not getattr(obj, 'hide_render', False)):
+                return False, 'Shadow-casting lights are on; out-of-camera trees could affect visible shadows'
+    return True, None
+
+
 def _animation_frames(start, end, step):
     """Include the end frame even if step does not divide the range."""
     if step < 1 or end < start:
@@ -959,6 +975,12 @@ class FT_OT_Generate(bpy.types.Operator):
                 need_pruning = (s.ft_camera_cull or s.ft_min_pixels_enabled or
                                 s.ft_render_distance_enabled)
                 if need_pruning or lod_worthwhile:
+                    if need_pruning:
+                        allowed, reason = _animation_culling_policy(
+                            scene, allow_shadow_culling=s.ft_allow_shadow_culling)
+                        if not allowed:
+                            need_pruning = False
+                            self.report({'WARNING'}, 'Camera pruning skipped: %s' % reason)
                     use_segments = (s.ft_animation_segmented and need_pruning and
                                     s.ft_animation_step == 1)
                     points, point_ids, fixed_flags, counts, sampled, segment_masks, segment_span = _animation_plan(
@@ -1310,6 +1332,9 @@ class FT_PG_Properties(bpy.types.PropertyGroup):
     ft_auto_animation_profile: BoolProperty(
         name='Apply Animation Fast EEVEE', default=False,
         description='Opt in to lighting/sample changes; OFF keeps your existing final-render quality for fair geometry benchmarks')
+    ft_allow_shadow_culling: BoolProperty(
+        name='Allow Shadow-loss Culling', default=False,
+        description='Opt in to pruning even with shadow-casting lights: offscreen tree shadows may disappear')
     ft_animation_segmented: BoolProperty(
         name='Temporal Culling (16 Segments)', default=True,
         description='Render only tree instances potentially visible in the current time segment')
@@ -1351,6 +1376,7 @@ class FT_PT_Panel(bpy.types.Panel):
             row.prop(s, 'ft_animation_step')
             row.prop(s, 'ft_animation_lod_guard')
             layout.prop(s, 'ft_animation_segmented')
+            layout.prop(s, 'ft_allow_shadow_culling')
             layout.prop(s, 'ft_auto_animation_profile')
             if s.ft_animation_step != 1 and s.ft_animation_segmented:
                 layout.label(text='Temporal segments require step 1; falling back to whole clip.', icon='INFO')
@@ -1397,6 +1423,8 @@ class FT_PT_Panel(bpy.types.Panel):
         box.operator('forest_turbo.profile_restore', icon='LOOP_BACK')
         box.label(text='Animation: full resolution, persistent data on.')
         box.label(text='Persistent data uses more RAM/VRAM; monitor memory.')
+        box.label(text='With cast shadows: culling OFF unless opt-in.')
+        box.label(text='Motion blur ON: culling disabled for safety.')
         foliage_box = layout.box()
         foliage_box.label(text='Foliage transparency (optional)', icon='MATERIAL')
         foliage_box.prop(s, 'ft_alpha_clip_threshold')
