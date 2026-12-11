@@ -2,7 +2,7 @@
 bl_info = {
     "name": "Forest Turbo - Bforartists 3.5.1",
     "author": "OpenAI",
-    "version": (2, 1, 0),
+    "version": (2, 2, 0),
     "blender": (3, 5, 0),
     "location": "3D View > Sidebar (N) > Forest Turbo",
     "description": "Animation-stable instanced forests, conservative camera-path culling and EEVEE 3.5 presets",
@@ -668,13 +668,43 @@ RENDER_KEYS = ('resolution_percentage', 'use_simplify',
 
 
 def _snapshot(scene):
+    # Blender/Bforartists 3.5 controls shadow casting on individual Lights.
+    # SceneEEVEE.use_shadows is not guaranteed to exist in this version.
+    lights = {}
+    for obj in scene.objects:
+        if obj.type == 'LIGHT' and obj.data.name not in lights:
+            data = obj.data
+            lights[data.name] = {key: bool(getattr(data, key)) for key in
+                                 ('use_shadow', 'use_contact_shadow')
+                                 if hasattr(data, key)}
     return {
         'render_engine': scene.render.engine,
         'eevee': {k: getattr(scene.eevee, k) for k in EEVEE_KEYS
                   if hasattr(scene.eevee, k)},
         'render': {k: getattr(scene.render, k) for k in RENDER_KEYS
                    if hasattr(scene.render, k)},
+        'lights': lights,
     }
+
+
+def _apply_light_shadows(scene, stored, disable=False):
+    seen = set()
+    for obj in scene.objects:
+        if obj.type != 'LIGHT' or obj.data.name in seen:
+            continue
+        data = obj.data
+        seen.add(data.name)
+        if disable:
+            values = {'use_shadow': False, 'use_contact_shadow': False}
+        else:
+            values = stored.get(data.name, {})
+        for key, value in values.items():
+            if hasattr(data, key):
+                try:
+                    setattr(data, key, value)
+                except (AttributeError, RuntimeError) as exc:
+                    print('[Forest Turbo] Cannot change %s.%s: %s' %
+                          (data.name, key, exc))
 
 
 def _apply_values(target, changes):
@@ -742,7 +772,7 @@ def _profile(scene, mode):
         backup = json.loads(scene[BACKUP_KEY])
         current = _snapshot(scene)
         changed = False
-        for section in ('eevee', 'render'):
+        for section in ('eevee', 'render', 'lights'):
             backup.setdefault(section, {})
             for key, value in current[section].items():
                 if key not in backup[section]:
@@ -753,6 +783,9 @@ def _profile(scene, mode):
     scene.render.engine = 'BLENDER_EEVEE'  # 3.5.x EEVEE, not EEVEE Next
     _apply_values(scene.eevee, eve)
     _apply_values(scene.render, render)
+    snapshot = json.loads(scene[BACKUP_KEY])
+    _apply_light_shadows(scene, snapshot.get('lights', {}),
+                         disable=mode != 'balanced')
 
 
 class FT_OT_Generate(bpy.types.Operator):
@@ -987,6 +1020,7 @@ class FT_OT_ProfileRestore(bpy.types.Operator):
             scene.render.engine = backup['render_engine']
             _apply_values(scene.eevee, backup['eevee'])
             _apply_values(scene.render, backup['render'])
+            _apply_light_shadows(scene, backup.get('lights', {}), disable=False)
             del scene[BACKUP_KEY]
         except Exception as exc:
             self.report({'ERROR'}, 'Cannot restore saved settings: %s' % exc)
